@@ -5,6 +5,12 @@
 # element. This adds one to MainActivity and MainActivity$MainActivityTagged,
 # rebuilds and re-signs the APK with a local key, and copies it to Downloads.
 #
+# It also stops pointer events from releasing held Shift/Ctrl/Alt: Quest
+# controller pointer MotionEvents report metaState 0, so TouchInputHandler's
+# releaseStuckModifiers(event.getMetaState()) let go of Bluetooth-keyboard
+# modifiers on every pointer move (Shift/Ctrl-click didn't work). Key events
+# still clean up genuinely stuck modifiers.
+#
 #   patch-termux-x11.sh [WIDTHdp HEIGHTdp]    (default 1440 1000)
 #
 # Run it again after every Termux:X11 update. Start X with termux-x11-patched,
@@ -34,7 +40,7 @@ trap 'rm -rf "$WORK"' EXIT
 cp "$APK" "$WORK/orig.apk"
 
 echo "Decoding $(aapt dump badging "$WORK/orig.apk" 2>/dev/null | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")..."
-apktool d -f -s "$WORK/orig.apk" -o "$WORK/dec" >/dev/null
+apktool d -f "$WORK/orig.apk" -o "$WORK/dec" >/dev/null
 
 python3 -I - "$WORK/dec/AndroidManifest.xml" "$W" "$H" <<'EOF'
 import re, sys
@@ -50,6 +56,22 @@ s, n2 = re.subn(r'(<activity [^>]*MainActivity\$MainActivityTagged"[^>]*)/>',
                 r'\1>\n            ' + tag + r'\n        </activity>', s, count=1)
 if not (n1 and n2):
     sys.exit(f"Manifest layout changed upstream (main={n1}, tagged={n2}); patch needs updating.")
+open(path, 'w').write(s)
+EOF
+
+python3 -I - "$WORK/dec/smali/com/termux/x11/input/TouchInputHandler.smali" <<'EOF'
+import re, sys
+path = sys.argv[1]
+s = open(path).read()
+marker = '# patched: pointer events no longer release held modifiers'
+pat = (r'(\.method public handleTouchEvent\(Landroid/view/View;Landroid/view/View;Landroid/view/MotionEvent;\)Z.*?)'
+       r'iget-object (v\d+), p0, Lcom/termux/x11/input/TouchInputHandler;->mInjector:Lcom/termux/x11/input/InputEventSender;\s*'
+       r'invoke-virtual \{p3\}, Landroid/view/MotionEvent;->getMetaState\(\)I\s*'
+       r'move-result (v\d+)\s*'
+       r'invoke-virtual \{\2, \3\}, Lcom/termux/x11/input/InputEventSender;->releaseStuckModifiers\(I\)V')
+s, n = re.subn(pat, lambda m: m.group(1) + marker, s, count=1, flags=re.S)
+if not n and marker not in s:
+    sys.exit("TouchInputHandler.handleTouchEvent changed upstream; modifier patch needs updating.")
 open(path, 'w').write(s)
 EOF
 

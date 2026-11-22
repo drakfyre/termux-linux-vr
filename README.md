@@ -15,6 +15,8 @@ Chromium needs no extra flags: it uses ANGLE on top of the GPU driver, so WebGL 
 
 Horizon OS opens Termux:X11 in a small 1024x640 panel. On a Quest, the setup script offers to patch the app so it opens at 1440x1000 instead. It rebuilds your installed Termux:X11 on the headset (with apktool) and re-signs it with a key made just for you (`~/.android-patch-key.jks`). Near the end you'll be asked to uninstall the official app and install the patched one.
 
+The patch also fixes Shift-click and Ctrl-click with a Bluetooth keyboard. The stock app lets go of held Shift/Ctrl every time the controller pointer moves, so multi-selecting icons and files in XFCE doesn't work.
+
 * After a Termux:X11 update, run `patch-termux-x11` again (or `patch-termux-x11 WIDTH HEIGHT` for a different size) and install the APK it makes. It installs over the old one.
 * Keep `~/.android-patch-key.jks`. If you lose it, you'll have to uninstall Termux:X11 before installing a newly patched build.
 * `~/start-linux.sh` starts X with `~/bin/termux-x11-patched`, because the stock `termux-x11` command rejects the re-signed app.
