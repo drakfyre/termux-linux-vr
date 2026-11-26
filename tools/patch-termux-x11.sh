@@ -12,6 +12,7 @@
 # still clean up genuinely stuck modifiers.
 #
 #   patch-termux-x11.sh [WIDTHdp HEIGHTdp]    (default 1440 1000)
+#   HEADLINK=1 patch-termux-x11.sh ...       (also add Quest head tracking, see headlink/)
 #
 # Run it again after every Termux:X11 update. Start X with termux-x11-patched,
 # because the stock termux-x11 command rejects the re-signed app.
@@ -70,13 +71,55 @@ pat = (r'(\.method public handleTouchEvent\(Landroid/view/View;Landroid/view/Vie
        r'move-result (v\d+)\s*'
        r'invoke-virtual \{\2, \3\}, Lcom/termux/x11/input/InputEventSender;->releaseStuckModifiers\(I\)V')
 s, n = re.subn(pat, lambda m: m.group(1) + marker, s, count=1, flags=re.S)
-if not n and marker not in s:
+# Already patched? apktool drops smali comments, so look for the call itself being gone.
+body = re.search(r'\.method public handleTouchEvent\(Landroid/view/View;Landroid/view/View;Landroid/view/MotionEvent;\)Z.*?\.end method', s, re.S)
+already = body is not None and 'releaseStuckModifiers' not in body.group(0)
+if not n and marker not in s and not already:
     sys.exit("TouchInputHandler.handleTouchEvent changed upstream; modifier patch needs updating.")
 open(path, 'w').write(s)
 EOF
 
+# Optional (HEADLINK=1): head tracking for X programs (see tools/headlink/HeadLink.java).
+# Off at runtime until something sends the com.termux.x11.HEADLINK broadcast.
+HL=$(dirname "$(readlink -f "$0")")/headlink
+if [ "${HEADLINK:-0}" = 1 ]; then
+  echo "Adding HeadLink (OpenXR head tracking)..."
+  [ -f "$HL/out/classes.dex" ] || "$HL/build.sh" >/dev/null
+  mkdir -p "$WORK/dec/lib/arm64-v8a"
+  cp "$HL"/out/lib/arm64-v8a/*.so "$WORK/dec/lib/arm64-v8a/"
+  python3 -I - "$WORK/dec/AndroidManifest.xml" "$WORK/dec/smali/com/termux/x11/MainActivity.smali" <<'EOF'
+import re, sys
+man, smali = sys.argv[1], sys.argv[2]
+s = open(man).read()
+if 'org.khronos.openxr.permission.OPENXR"' not in s:
+    add = ('<uses-permission android:name="org.khronos.openxr.permission.OPENXR"/>\n'
+           '    <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM"/>\n'
+           '    <queries>\n'
+           '        <provider android:authorities="org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker"/>\n'
+           '        <intent><action android:name="org.khronos.openxr.OpenXRRuntimeService"/></intent>\n'
+           '        <intent><action android:name="org.khronos.openxr.OpenXRApiLayerService"/></intent>\n'
+           '    </queries>\n    ')
+    s, n = re.subn(r'(<application\b)', lambda m: add + m.group(1), s, count=1)
+    if not n: sys.exit("no <application> in manifest")
+    open(man, 'w').write(s)
+s = open(smali).read()
+hook = 'invoke-static {p0}, Lcom/termux/x11/headlink/HeadLink;->attach(Landroid/app/Activity;)V'
+if hook not in s:
+    pat = (r'(\.method protected onCreate\(Landroid/os/Bundle;\)V.*?'
+           r'invoke-super \{p0, p1\}, L[^;]+;->onCreate\(Landroid/os/Bundle;\)V\n)')
+    s, n = re.subn(pat, lambda m: m.group(1) + '\n    ' + hook + '\n', s, count=1, flags=re.S)
+    if not n: sys.exit("MainActivity.onCreate changed upstream; HeadLink hook needs updating.")
+    open(smali, 'w').write(s)
+EOF
+fi
+
 echo "Rebuilding with ${W}x${H}dp default panel..."
 apktool b "$WORK/dec" -o "$WORK/unsigned.apk" >/dev/null
+if [ "${HEADLINK:-0}" = 1 ]; then
+  n=$(unzip -Z1 "$WORK/unsigned.apk" | grep -c '^classes[0-9]*\.dex$')
+  mkdir -p "$WORK/hl" && cp "$HL/out/classes.dex" "$WORK/hl/classes$((n + 1)).dex"
+  (cd "$WORK/hl" && zip -q "$WORK/unsigned.apk" "classes$((n + 1)).dex")
+fi
 zipalign -f -p 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
 
 if [ ! -f "$KEY" ]; then
