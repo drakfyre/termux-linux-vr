@@ -25,8 +25,11 @@ import java.nio.charset.StandardCharsets;
  *                   "STAT text" every 2 s.
  *
  * Head pose: an OpenXR session with a hidden GLES context (native/headtrack.c), read in the
- * STATIONARY reference space, which is the space Horizon reports window poses in.
+ * STATIONARY reference space.
  * Panel pose + physical size: horizonos VolumetricWindowManager.getWindowInfo (reflection).
+ * Window poses are in Horizon's own RAW space, which only sometimes coincides with stationary
+ * (2026-11-27 it was ~1.8 m and 131 deg off). RawSpace measures that transform live from the head
+ * seen in both spaces and maps the panel into stationary. --ez rawfix false turns that off.
  */
 public final class HeadLink {
     static final String TAG = "HeadLink";
@@ -38,6 +41,8 @@ public final class HeadLink {
     static boolean registered, libTried;
     static Thread thread;
     static volatile String stat = "off";
+    static final RawSpace raw = new RawSpace();
+    static volatile boolean rawFix = true;
 
     private HeadLink() {}
 
@@ -61,6 +66,7 @@ public final class HeadLink {
     static final BroadcastReceiver RECEIVER = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent in) {
             port = in.getIntExtra("port", port);
+            if (in.hasExtra("rawfix")) { rawFix = in.getBooleanExtra("rawfix", true); Log.i(TAG, "RAWSPACE fix " + rawFix + " " + raw.info()); return; }
             if (in.getBooleanExtra("on", true)) { on = true; start(); }
             else { on = false; stop(); }
         }
@@ -155,17 +161,28 @@ public final class HeadLink {
         float[] head = new float[28], win = new float[7], wh = new float[2];
         float[] R = new float[3], U = new float[3], N = new float[3];
         boolean haveWin = false;
-        long nextWin = 0, nextStat = 0, sent = 0;
+        long nextWin = 0, nextStat = 0, nextRaw = 0, sent = 0;
+        int rawJumps = 0;
+        boolean rawLogged = false;
         try (DatagramSocket sock = new DatagramSocket()) {
             InetAddress lo = InetAddress.getByName("127.0.0.1");
             while (true) {
                 Activity a = act;
                 if (!on || a == null) { Thread.sleep(250); continue; }
                 long now = android.os.SystemClock.uptimeMillis();
+                if (now >= nextRaw) {                    // RAW (window) space vs stationary (head)
+                    nextRaw = now + 250;
+                    if (raw.init()) {
+                        raw.sample();
+                        if (raw.valid && !rawLogged) { rawLogged = true; Log.i(TAG, "RAWSPACE first " + raw.info()); }
+                        if (raw.jumps != rawJumps) { rawJumps = raw.jumps; Log.i(TAG, "RAWSPACE re-anchored " + raw.info()); }
+                    } else if (!rawLogged) { rawLogged = true; Log.i(TAG, "RAWSPACE unavailable: " + raw.why); nextRaw = Long.MAX_VALUE; }
+                }
                 if (now >= nextWin) {                    // the panel only moves when dragged
                     nextWin = now + 100;
                     haveWin = window(a, win, wh);
                     if (haveWin) {
+                        if (rawFix) raw.toStationary(win);   // nativePoseAt and the loop both prefer stationary, else stage
                         qrot(win, 3, 1, 0, 0, R); qrot(win, 3, 0, 1, 0, U); qrot(win, 3, 0, 0, 1, N);
                     }
                 }
@@ -189,9 +206,10 @@ public final class HeadLink {
                 }
                 if (now >= nextStat) {
                     nextStat = now + 2000;
-                    stat = String.format(java.util.Locale.ROOT, "%s | win %s %.3fx%.3f m | space %s | sent %d | %s",
+                    stat = String.format(java.util.Locale.ROOT, "%s | win %s %.3fx%.3f m | space %s | sent %d | %s | %s%s",
                             on ? "on" : "off", haveWin ? "ok" : "none", wh[0], wh[1],
-                            o == 21 ? "stationary" : o == 7 ? "stage" : "none", sent, nativeStatus());
+                            o == 21 ? "stationary" : o == 7 ? "stage" : "none", sent, nativeStatus(),
+                            rawFix ? "" : "[fix OFF] ", raw.info());
                     byte[] b = ("STAT " + stat).getBytes(StandardCharsets.UTF_8);
                     sock.send(new DatagramPacket(b, b.length, lo, port));
                 }

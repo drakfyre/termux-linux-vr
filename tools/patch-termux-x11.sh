@@ -85,6 +85,9 @@ HL=$(dirname "$(readlink -f "$0")")/headlink
 if [ "${HEADLINK:-0}" = 1 ]; then
   echo "Adding HeadLink (OpenXR head tracking)..."
   [ -f "$HL/out/classes.dex" ] || "$HL/build.sh" >/dev/null
+  # Re-patching a patched install: drop the old HeadLink classes, or the runtime would load
+  # them (first dex wins) instead of the fresh ones added below.
+  rm -rf "$WORK"/dec/smali*/com/termux/x11/headlink
   mkdir -p "$WORK/dec/lib/arm64-v8a"
   cp "$HL"/out/lib/arm64-v8a/*.so "$WORK/dec/lib/arm64-v8a/"
   python3 -I - "$WORK/dec/AndroidManifest.xml" "$WORK/dec/smali/com/termux/x11/MainActivity.smali" <<'EOF'
@@ -101,6 +104,17 @@ if 'org.khronos.openxr.permission.OPENXR"' not in s:
            '    </queries>\n    ')
     s, n = re.subn(r'(<application\b)', lambda m: add + m.group(1), s, count=1)
     if not n: sys.exit("no <application> in manifest")
+    open(man, 'w').write(s)
+# HeadLink's OpenXR session makes Horizon treat X11 as an XR app: declare hand tracking so it
+# doesn't ask for controllers (not required, controllers still work).
+if 'com.oculus.permission.HAND_TRACKING"' not in s:
+    add = ('<uses-permission android:name="com.oculus.permission.HAND_TRACKING"/>\n'
+           '    <uses-feature android:name="oculus.software.handtracking" android:required="false"/>\n    ')
+    s, n = re.subn(r'(<application\b)', lambda m: add + m.group(1), s, count=1)
+    meta = ('\n        <meta-data android:name="com.oculus.handtracking.frequency" android:value="HIGH"/>'
+            '\n        <meta-data android:name="com.oculus.handtracking.version" android:value="V2.0"/>')
+    s, n2 = re.subn(r'(<application\b[^>]*[^/]>)', lambda m: m.group(1) + meta, s, count=1)
+    if not (n and n2): sys.exit("hand tracking: no <application> in manifest")
     open(man, 'w').write(s)
 s = open(smali).read()
 hook = 'invoke-static {p0}, Lcom/termux/x11/headlink/HeadLink;->attach(Landroid/app/Activity;)V'
