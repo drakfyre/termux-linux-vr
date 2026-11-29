@@ -89,6 +89,7 @@ install_claude() {
     put claude/c "$BIN/c"
     put claude/claude-remote "$BIN/claude-remote"
     put claude/claude-done "$BIN/claude-done"
+    [ -f "$HOME/.config/c/tmux.conf" ] || put claude/tmux.conf "$HOME/.config/c/tmux.conf" 644
     put claude/fake-hostname.js "$LIB/fake-hostname.js" 644
     command -v claude >/dev/null \
         || warn "Claude Code itself isn't installed yet; these helpers need the 'claude' command."

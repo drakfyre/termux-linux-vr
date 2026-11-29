@@ -4,11 +4,13 @@
 #   c ARGS...  always a new session; args go to claude (c -c, c --resume)
 # Detach with Ctrl-b then d; `c` brings it back. Several sessions get named claude, claude-2, ...
 # Folder: $CLAUDE_DIR (default ~/ClaudeProjects). Tmux socket: $C_TMUX_SOCKET (default "claude").
+# Its tmux settings: ~/.config/c/tmux.conf (mouse, long history; Ctrl+B twice sends Ctrl+B to Claude).
 DIR=${CLAUDE_DIR:-$HOME/ClaudeProjects}
 mkdir -p "$DIR" && cd "$DIR" || exit 1
 command -v termux-wake-lock >/dev/null && termux-wake-lock   # stay awake while detached
 [ -n "$TMUX" ] && exec claude "$@"                           # already inside tmux
 T=(tmux -L "${C_TMUX_SOCKET:-claude}")
+[ -f "$HOME/.config/c/tmux.conf" ] && T+=(-f "$HOME/.config/c/tmux.conf")
 if [ $# -eq 0 ]; then
   s=$("${T[@]}" list-sessions -F '#{session_attached} #{session_name}' 2>/dev/null |
       awk '$1 == 0 && $2 ~ /^claude/ { print $2; exit }')

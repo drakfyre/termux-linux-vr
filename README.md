@@ -38,3 +38,30 @@ Once you have both applications installed on your phone, open the primary **Term
 ```bash
 curl -O https://raw.githubusercontent.com/drakfyre/termux-linux-vr/main/termux-linux-vr-setup.sh && chmod +x termux-linux-vr-setup.sh && ./termux-linux-vr-setup.sh
 ```
+
+## Optional tools
+
+Setup asks about each of these groups (yes/no). To add one later, run `install-extras` (it asks about each group), or name them: `install-extras claude quest`. `install-extras --list` shows the groups. Everything goes into `~/bin`, which the installer puts on your PATH. The sources live in [`tools/`](tools/).
+
+* **claude**: helpers for [Claude Code](https://code.claude.com) (install Claude Code itself first).
+  * `c` runs Claude in a tmux session, so closing the terminal doesn't end it. Run `c` again to get back to it; `c -c` / `c --resume` pass options through. Detach with Ctrl+B then D. Claude Code also uses Ctrl+B, so press it twice to send it to Claude. Its tmux settings (mouse scrolling, long history) are in `~/.config/c/tmux.conf`.
+  * `claude-remote start|stop|status|attach` keeps `claude remote-control` running in the background so you can drive this device from the Claude app. Android always calls itself "localhost" (only root can rename it), so it makes Claude see a real name instead: your device model, or whatever you put in `~/.config/device-name`. Optional settings: `CLAUDE_REMOTE_NAME`, `CLAUDE_REMOTE_HOSTNAME`, `CLAUDE_REMOTE_DIR`, `CLAUDE_REMOTE_MODE`.
+  * `claude-done "message"` pops up a notification (Android via the Termux:API app, plus the desktop's). Ask Claude to run it when it finishes a task.
+* **quest** (Quest only): adb and headset tools.
+  * `adb-quest`: Termux's own `adb` crashes on Quest before it even starts (its exported `__system_property_get` confuses Quest's memory allocator). This keeps a patched copy that works, re-patched automatically after updates. Plain `adb` runs it too.
+  * `adb-port` finds this headset's Wireless debugging port over mDNS, so you can `adb connect 127.0.0.1:$(adb-port)`. Pair once first: `adb pair 127.0.0.1:<pairing port> <code>`.
+  * `wireless-debug-settings` (desktop icon "Wireless Debugging") opens Android's real Wireless debugging page, which Horizon OS hides.
+  * `vrshell-restart` (desktop icon "Restart Quest Home"): after a long uptime the Quest home can get stuck at a low frame rate. This force-stops it over adb, and it comes right back. Your Termux windows survive.
+  * `apk-install`: double-clicking an APK in the file manager moves it to Download and opens Android's Files app there; tap it to install.
+  * `adb-mirror-gui` (desktop icon "Mirror Device") lists devices with Wireless debugging on your Wi-Fi and mirrors/controls one with scrcpy (it offers pairing if needed). Name devices in `~/.config/adb-names` (`SERIAL Name` per line). `adb-mirror IP:PORT` is the command-line version.
+  * `quest-push HOST:PORT FOLDER [DEST]` copies a big folder to another Quest over wireless adb, with retries and a progress file.
+* **x11**: desktop helpers.
+  * `x11-kick-window 'title regex'`: on Termux:X11 + xfwm, new windows sometimes stay invisible until minimized and restored. This does that automatically (run it in the background just before opening the window).
+  * `x11-toggle-keybar` (desktop icon "Toggle Button Bar") shows/hides Termux:X11's extra-keys bar.
+  * `quest-app-menu` adds an Applications > Quest menu with every Android app on the device, icons included. Run it again after installing apps.
+* **gpu**: launchers that use the real GPU.
+  * `godot-gpu` runs Godot (`pkg install godot`) on the GPU through VirGL with the Compatibility renderer (~10x faster than software). It includes a small EGL fix that Godot 4.7 needs with Mesa 26.3+.
+  * `blender-gpu` runs Blender 5 (TUR package `blender5`) with OpenGL 4.6 through Zink, on Android's own Adreno Vulkan driver. That needs the TUR package `pipetto-crypto-vulkan-icd-wrapper`, which the installer does **not** add for you: once it's installed, Mesa picks Zink for the whole desktop instead of VirGL. (In our tests that was as fast or faster, and much better for video in Chromium.) EEVEE crashes the Adreno shader compiler, so stay in Solid view and render with Cycles.
+* **vault** (XFCE): `vault init` sets a password, then the "Open Vault" / "Close Vault" desktop icons open an encrypted folder in Thunar. Files are encrypted with rclone crypt (names too). While it's open they're decrypted on the fly in memory, never written to disk, and it closes itself after 10 idle minutes. Back up the vault's whole storage folder, both its encrypted data and its salt file: without the salt the password can't open it. `vault` with no arguments shows where it lives.
+
+Not included yet: `wifi-adb`, which turns Wireless debugging on without adb but needs a small helper app.
