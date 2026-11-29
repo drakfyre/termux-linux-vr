@@ -1,0 +1,229 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# vault — a password-protected, self-growing encrypted folder (no root/FUSE).
+#
+# Files live encrypted in ~/.vault/data (names AND contents encrypted, one
+# encrypted file per real file, so it grows as you add). While open, rclone
+# serves it over WebDAV on 127.0.0.1 and decrypts/encrypts on the fly; nothing
+# decrypted is ever written to disk.
+#
+#   vault init      set the password (once)
+#   vault open      start serving + mount in Thunar: dav://vault@localhost:8473/
+#   vault close     unmount and stop serving
+#   vault status
+#   vault passwd    change the password (re-encrypts everything, in memory)
+# It closes itself after 10 minutes without use (VAULT_IDLE_MIN to change;
+# 0 = never). "Use" = anything read, written or listed through it.
+# In bash use gio: gio list|cat|copy|remove|mkdir dav://vault@localhost:8473/...
+# Add --gui to use password dialogs + notifications (used by the desktop icons).
+# Deletes are permanent. Back up by copying the whole ~/.vault folder
+# (data/ AND salt; without the salt the password can't open it).
+#
+# Long names: crypt's encrypted names are ~1.6x longer and Android allows 255
+# bytes per name, so the store goes through vault-shim.py, a tiny WebDAV server
+# BELOW crypt (it only ever sees ciphertext) that maps too-long names to short
+# hashes. It listens on a private unix socket. Chain while open:
+#   Thunar -> rclone serve webdav -> :crypt: -> :webdav: -> vault-shim -> data/
+#
+# Crypto: rclone crypt (XSalsa20-Poly1305, scrypt key from your password +
+# a random per-vault salt). The password is never written to disk.
+
+set -u
+VDIR="${VAULT_DIR:-$HOME/.vault}"  # encrypted store + salt (VAULT_DIR is for testing)
+DATA="$VDIR/data"
+SALT="$VDIR/salt"
+PIDF="$VDIR/serve.pid"       # WebDAV server
+SHIM="$(dirname "$(readlink -f "$0")")/vault-shim.py"
+SHIMPID="$VDIR/shim.pid"
+ACT="$VDIR/activity"         # mtime = last use (bumped by vault-shim)
+WATCHPID="$VDIR/idle.pid"    # idle auto-close watcher
+IDLE_MIN=${VAULT_IDLE_MIN:-10}
+IDLE_S=${VAULT_IDLE_SECS:-$(( IDLE_MIN * 60 ))}   # (seconds override is for testing)
+# unix socket paths max out at 108 bytes, so keep it short ($PREFIX/tmp is
+# inside Termux's private app dir; the socket itself is mode 600)
+SOCK="${PREFIX:-/tmp}/tmp/vault-$(printf '%s' "$VDIR" | md5sum | cut -c1-8).sock"
+PORT=${VAULT_PORT:-8473}
+URL="dav://vault@localhost:$PORT/"
+GUI=0
+args=()
+for a in "$@"; do [ "$a" = --gui ] && GUI=1 || args+=("$a"); done
+set -- "${args[@]+"${args[@]}"}"
+
+zen() {  # zenity, plus the Termux:X11/xfwm "invisible until minimized" workaround
+  KICK_ONCE=1 x11-kick-window '^Vault' 15 >/dev/null 2>&1 & local k=$!
+  zenity "$@"; local r=$?
+  kill $k 2>/dev/null; return $r
+}
+say() {  # message to terminal or notification
+  if [ $GUI = 1 ]; then notify-send -i dialog-password "Vault" "$1" 2>/dev/null || zen --info --title=Vault --text="$1"
+  else echo "$1"; fi
+}
+die() {
+  if [ $GUI = 1 ]; then zen --error --title=Vault --text="$1" 2>/dev/null; else echo "vault: $1" >&2; fi
+  exit 1
+}
+ask_pw() {  # ask_pw "prompt" -> sets PW
+  if [ $GUI = 1 ]; then
+    PW=$(zen --password --title="Vault: $1" 2>/dev/null) || exit 1
+  else
+    read -rsp "$1: " PW; echo >&2
+  fi
+  [ -n "$PW" ] || die "Empty password."
+}
+use_key() {  # point rclone's on-the-fly :crypt: remote at the store with key $PW
+  export RCLONE_CONFIG=/dev/null
+  export RCLONE_CRYPT_REMOTE=":webdav:data"
+  export RCLONE_WEBDAV_URL="http://vault/" RCLONE_WEBDAV_UNIX_SOCKET="$SOCK" RCLONE_WEBDAV_VENDOR=rclone
+  export RCLONE_CRYPT_PASSWORD=$(printf '%s' "$PW" | rclone obscure -)
+  export RCLONE_CRYPT_PASSWORD2=$(rclone obscure - < "$SALT")
+}
+check_key() { [ "$(rclone cat :crypt:check 2>/dev/null)" = "vault-ok" ]; }
+need_init() { [ -f "$SALT" ] || die "No vault yet. Run: vault init"; }
+serving() { [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }
+shim_running() { [ -f "$SHIMPID" ] && kill -0 "$(cat "$SHIMPID")" 2>/dev/null && [ -S "$SOCK" ]; }
+shim_up() {  # start the long-name layer (if needed); stopped again on exit unless open
+  trap 'serving || shim_down' EXIT
+  shim_running && return
+  VAULT_SHIM_ACTIVITY="$ACT" python3 -I "$SHIM" "$VDIR" "$SOCK" data data.new >> "$VDIR/shim.log" 2>&1 < /dev/null &
+  echo $! > "$SHIMPID"
+  for _ in $(seq 50); do [ -S "$SOCK" ] && return; sleep 0.1; done
+  die "The vault's file layer didn't start: $(tail -2 "$VDIR/shim.log")"
+}
+watch_up() {  # start the idle auto-close watcher (if enabled and not running)
+  [ "$IDLE_S" -gt 0 ] 2>/dev/null || return 0
+  [ -f "$WATCHPID" ] && kill -0 "$(cat "$WATCHPID")" 2>/dev/null && return
+  touch "$ACT"
+  setsid nohup "$0" _idlewatch > /dev/null 2>&1 < /dev/null &
+  echo $! > "$WATCHPID"
+}
+watch_down() {  # (the watcher itself runs "close" via exec, so don't kill ourselves)
+  if [ -f "$WATCHPID" ]; then
+    [ "$(cat "$WATCHPID")" != "$$" ] && kill "$(cat "$WATCHPID")" 2>/dev/null
+    rm -f -- "$WATCHPID"
+  fi
+}
+shim_down() {
+  if [ -f "$SHIMPID" ]; then kill "$(cat "$SHIMPID")" 2>/dev/null; rm -f -- "$SHIMPID"; fi
+}
+find_dbus() {  # gio needs the desktop's session bus; borrow it from gvfsd
+  [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && return
+  local p; p=$(pgrep -x gvfsd | head -1)
+  [ -n "$p" ] && export $(tr '\0' '\n' < /proc/$p/environ | grep -E '^(DBUS_SESSION_BUS_ADDRESS|DISPLAY)=')
+}
+
+log_filter() {  # rclone JSON log lines -> "time LEVEL message", no plaintext names
+  local line
+  while IFS= read -r line; do
+    printf '%s\n' "$line" | jq -r '(.object // "") as $o
+      | "\(.time // "") \(.level // "" | ascii_upcase) \(.msg // ""
+         | if $o != "" then split($o) | join("[name hidden]") else . end)"' 2>/dev/null \
+      || echo "$(date -Is) (unparseable log line hidden)"
+    case $line in *"file name too long"*)
+      DISPLAY=${DISPLAY:-:0} notify-send -i dialog-warning Vault \
+        "A file name was too long to save, so that file was NOT saved. Try a shorter name." 2>/dev/null ;;
+    esac
+  done
+}
+
+cmd=${1:-status}
+case $cmd in
+init)
+  [ -f "$SALT" ] && die "A vault already exists in $VDIR."
+  ask_pw "New vault password"; p1=$PW
+  ask_pw "Repeat password"; [ "$PW" = "$p1" ] || die "Passwords don't match."
+  mkdir -p "$DATA" && chmod 700 "$VDIR"
+  head -c 32 /dev/urandom | base64 > "$SALT"
+  shim_up; use_key
+  printf 'vault-ok' | rclone rcat -q :crypt:check || die "Couldn't write the vault."
+  rclone mkdir :crypt:files
+  say "Vault created. Open it with: vault open"
+  ;;
+open)
+  need_init
+  if ! serving; then
+    ask_pw "Password"; shim_up; use_key
+    check_key || die "Wrong password."
+    # WebDAV login = user "vault" + your vault password (other Quest apps can
+    # reach localhost, so the server must not be open). No VFS cache, so no
+    # decrypted temp files ever touch the disk.
+    # JSON log so the decrypted file name (the "object" field) can be dropped:
+    # serve.log only ever holds time, level and the message (which names the
+    # ENCRYPTED path). The name is also scrubbed from the message, just in case.
+    find_dbus                 # before the launch, so the log filter can notify
+    : > "$VDIR/serve.log"; chmod 600 "$VDIR/serve.log"
+    # --dir-cache-time 1m: browsing folders reaches the shim, so it counts as use
+    RCLONE_USER=vault RCLONE_PASS="$PW" setsid nohup rclone serve webdav :crypt:files \
+      --addr "127.0.0.1:$PORT" --vfs-cache-mode off --dir-cache-time 1m -q --use-json-log \
+      > /dev/null 2> >(log_filter >> "$VDIR/serve.log") < /dev/null &
+    echo $! > "$PIDF"
+    for _ in $(seq 50); do
+      curl -s -o /dev/null "http://127.0.0.1:$PORT/" && break
+      serving || die "The server didn't start: $(tail -2 "$VDIR/serve.log")"
+      sleep 0.1
+    done
+    find_dbus
+    printf '%s\n' "$PW" | gio mount "$URL" >/dev/null 2>&1 || true
+  elif ! shim_running; then
+    shim_up                   # the file layer died (crash?) — bring it back
+  fi
+  touch "$ACT"; watch_up
+  say "Open: $URL"
+  [ $GUI = 1 ] && { thunar "$URL" >/dev/null 2>&1 & }
+  ;;
+close)
+  find_dbus; gio mount -u "$URL" >/dev/null 2>&1
+  if serving; then kill "$(cat "$PIDF")"; fi
+  rm -f -- "$PIDF"
+  shim_down
+  watch_down
+  say "Closed. 🔒"
+  ;;
+status)
+  [ -f "$SALT" ] || { echo "No vault (run: vault init)"; exit 0; }
+  n=$(find "$DATA" -type f ! -name '~*.n' | wc -l); sz=$(du -sh "$DATA" | cut -f1)
+  if serving; then
+    echo "OPEN: $URL"
+      [ -f "$ACT" ] && [ "$IDLE_S" -gt 0 ] 2>/dev/null && \
+      echo "Idle $(( ($(date +%s) - $(stat -c %Y "$ACT")) / 60 )) min; closes itself after $(( IDLE_S / 60 )) min idle"
+  else echo "CLOSED"; fi
+  echo "Encrypted store: $DATA ($n files, $sz)"
+  ;;
+passwd)
+  need_init; serving && die "Close the vault first."
+  ask_pw "Current password"; shim_up; use_key; check_key || die "Wrong password."
+  OLD_PASS=$RCLONE_CRYPT_PASSWORD OLD_SALT=$RCLONE_CRYPT_PASSWORD2
+  ask_pw "New password"; p1=$PW
+  ask_pw "Repeat new password"; [ "$PW" = "$p1" ] || die "Passwords don't match."
+  NEWDATA="$VDIR/data.new"; NEWSALT="$VDIR/salt.new"
+  rm -rf -- "${NEWDATA:?}"; mkdir -p "$NEWDATA"
+  head -c 32 /dev/urandom | base64 > "$NEWSALT"
+  NEW_PASS=$(printf '%s' "$PW" | rclone obscure -); NEW_SALT=$(rclone obscure - < "$NEWSALT")
+  # stream old-key remote -> new-key remote through memory, both through the shim
+  # (never read data/ directly: crypt would silently skip the long-name files)
+  OLDR=":crypt,remote=':webdav:data',password='$OLD_PASS',password2='$OLD_SALT':"
+  NEWR=":crypt,remote=':webdav:data.new',password='$NEW_PASS',password2='$NEW_SALT':"
+  undo() { rm -rf -- "${NEWDATA:?}" "$NEWSALT"; die "$1 Nothing changed; the old password still works."; }
+  rclone copy "$OLDR" "$NEWR" --create-empty-src-dirs -q || undo "Re-encrypting failed."
+  # compare every decrypted byte before deleting anything
+  rclone check "$OLDR" "$NEWR" --download -q || undo "The re-encrypted copy didn't match."
+  mv "$DATA" "$VDIR/data.oldkey" && mv "$NEWDATA" "$DATA" && mv "$NEWSALT" "$SALT"
+  rm -rf -- "$VDIR/data.oldkey"
+  say "Password changed."
+  ;;
+_idlewatch)  # internal: started by "open"; closes the vault after IDLE_MIN minutes unused
+  tick=$(( IDLE_S < 60 ? (IDLE_S + 1) / 2 : 30 ))
+  while serving; do
+    sleep "$tick"
+    last=$(stat -c %Y "$ACT" 2>/dev/null || echo 0)
+    if [ $(( $(date +%s) - last )) -ge "$IDLE_S" ]; then
+      rm -f -- "$WATCHPID"             # so "close" doesn't kill this watcher
+      "$0" close > /dev/null 2>&1      # lock first; the notice can't hold it up
+      find_dbus
+      timeout 15 notify-send -i dialog-password Vault \
+        "Vault closed: unused for $(( IDLE_S / 60 )) minutes. 🔒" > /dev/null 2>&1
+      exit 0
+    fi
+  done
+  rm -f -- "$WATCHPID"
+  ;;
+*) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

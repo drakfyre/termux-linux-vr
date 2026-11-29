@@ -1,0 +1,63 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Run Claude Code Remote Control in a detached tmux session, so this device can be driven
+# from the Claude phone app / claude.ai/code while it sits idle.
+#
+#   claude-remote [start]   start (no-op if already running)
+#   claude-remote stop      stop it
+#   claude-remote status    is it running? show the last lines of output
+#   claude-remote attach    view it live (detach again with Ctrl-b then d)
+#
+# Settings (environment variables):
+#   CLAUDE_REMOTE_NAME      session name shown in the app (default: the device model)
+#   CLAUDE_REMOTE_HOSTNAME  computer name shown in the app (default: ~/.config/device-name,
+#                           else the device model). Android's own hostname is always
+#                           "localhost" and only root can change it, so a small preload
+#                           (~/.local/lib/fake-hostname.js) makes Claude see this name.
+#   CLAUDE_REMOTE_DIR       folder it works in (default ~/ClaudeProjects)
+#   CLAUDE_REMOTE_MODE      permission mode for new sessions (default: default)
+# Restarting it ends sessions that are open from the app.
+# To start it at boot, install Termux:Boot and put `claude-remote start` in ~/.termux/boot/.
+
+SESSION=claude-remote
+MODEL=$(getprop ro.product.model 2>/dev/null); MODEL=${MODEL:-Android}
+NAME=${CLAUDE_REMOTE_NAME:-$MODEL}
+WORKDIR=${CLAUDE_REMOTE_DIR:-$HOME/ClaudeProjects}
+MODE=${CLAUDE_REMOTE_MODE:-default}
+HOST_DEFAULT=$(head -1 "$HOME/.config/device-name" 2>/dev/null)
+FAKE_HOSTNAME=${CLAUDE_REMOTE_HOSTNAME:-${HOST_DEFAULT:-${MODEL// /-}}}
+HOSTNAME_PRELOAD=$HOME/.local/lib/fake-hostname.js
+
+running() { tmux has-session -t "$SESSION" 2>/dev/null; }
+
+case "${1:-start}" in
+  start)
+    command -v claude >/dev/null || { echo "claude isn't installed (see the README)."; exit 1; }
+    command -v termux-wake-lock >/dev/null && termux-wake-lock
+    if running; then echo "Already running (claude-remote attach to view)."; exit 0; fi
+    mkdir -p "$WORKDIR"
+    PRE=""; [ -f "$HOSTNAME_PRELOAD" ] && PRE="--preload $HOSTNAME_PRELOAD"
+    # Restart loop: if remote-control exits (network drop, crash), try again after 30 s.
+    # Stop it with `claude-remote stop`, which kills the whole tmux session.
+    tmux new-session -d -s "$SESSION" -c "$WORKDIR" \
+      "env -u CLAUDECODE FAKE_HOSTNAME=\"$FAKE_HOSTNAME\" BUN_OPTIONS=\"$PRE\" bash -c 'while true; do
+         claude remote-control --name \"$NAME\" --permission-mode \"$MODE\"
+         echo \"[claude-remote] exited with \$? at \$(date +%T); restarting in 30 s\"
+         sleep 30
+       done'"
+    echo "Started Remote Control as \"$NAME\" on \"$FAKE_HOSTNAME\" in tmux session $SESSION."
+    ;;
+  stop)
+    if running; then tmux kill-session -t "$SESSION"; echo "Stopped."; else echo "Not running."; fi
+    command -v termux-wake-unlock >/dev/null && termux-wake-unlock
+    ;;
+  status)
+    if running; then echo "Running. Recent output:"; tmux capture-pane -p -t "$SESSION" | grep -v '^\s*$' | tail -15
+    else echo "Not running."; fi
+    ;;
+  attach)
+    exec tmux attach -t "$SESSION"
+    ;;
+  *)
+    echo "usage: claude-remote [start|stop|status|attach]"; exit 1
+    ;;
+esac

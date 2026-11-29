@@ -1,0 +1,25 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# blender-gpu [--vulkan] [blender args...]
+# Native Termux Blender 5.x (TUR package blender5) on the real Adreno GPU.
+# Default: OpenGL 4.6 via Mesa Zink on Android's own Adreno Vulkan driver
+# (pipetto-crypto-vulkan-icd-wrapper). --vulkan: Blender's Vulkan backend
+# straight on the wrapper (no Zink, untested).
+# Note: EEVEE (render + Material Preview/Rendered viewport) crashes the Adreno shader
+# compiler; use Solid view and render with Cycles.
+export DISPLAY="${DISPLAY:-:0}"
+# Zink here gives the window zero alpha, so a compositor shows the desktop through
+# Blender. Asking for a non-ARGB visual fixes it.
+export XLIB_SKIP_ARGB_VISUALS=1
+export VK_ICD_FILENAMES=$PREFIX/share/vulkan/icd.d/wrapper_icd.aarch64.json
+backend=()
+if [ "$1" = "--vulkan" ]; then
+  shift; backend=(--gpu-backend vulkan)
+else
+  export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink
+fi
+# Termux:X11 + xfwm can leave new windows invisible; kick it once it appears.
+[ -x ~/bin/x11-kick-window ] && ~/bin/x11-kick-window 'Blender' 40 &
+# BLENDER_ADDONS=name1,name2 loads add-ons at startup (e.g. blender_mcp).
+addons=(); [ -n "$BLENDER_ADDONS" ] && addons=(--addons "$BLENDER_ADDONS")
+BLENDER=$(command -v blender-5.2 || command -v blender)
+exec "$BLENDER" "${backend[@]}" "${addons[@]}" "$@"

@@ -13,11 +13,13 @@
 #  - Windows App Support (Wine/Hangover)
 #  - Termux:X11 autolaunch
 #  - Quest: optional bigger Termux:X11 window (patched on-device)
+#  - Optional tool groups: Claude Code helpers, Quest/adb tools,
+#    desktop helpers, GPU launchers, encrypted vault (tools/install-extras.sh)
 #  - Special edition banners :>
 #######################################################
 
 # ============== CONFIGURATION ==============
-TOTAL_STEPS=13
+TOTAL_STEPS=14
 PATCH_X11="no"
 X11_WIDTH=1440
 X11_HEIGHT=1000
@@ -26,6 +28,7 @@ ASSET_DIR=""
 CURRENT_STEP=0
 DE_CHOICE="1"
 DE_NAME="XFCE4"
+EXTRAS=()
 
 # ============== COLORS ==============
 RED='\033[0;31m'
@@ -201,7 +204,33 @@ setup_environment() {
             echo -e "${GREEN}[+] Termux:X11 will be patched.${NC}"
         fi
     fi
+
+    ask_extras
     sleep 2
+}
+
+# Optional tool groups (tools/install-extras.sh). Asked up front so the long
+# install can run unattended; installed in step_extras.
+ask_extras() {
+    [ -n "$ASSET_DIR" ] && [ -f "$ASSET_DIR/tools/install-extras.sh" ] || return 0
+    echo ""
+    echo -e "${CYAN}Optional tools (each one is a yes/no; add more later with install-extras):${NC}"
+    local g a desc
+    for g in claude quest x11 gpu vault; do
+        [ "$g" == "quest" ] && [ "$GPU_DRIVER" != "virgl" ] && continue   # Quest only
+        [ "$g" == "vault" ] && [ "$DE_CHOICE" != "1" ] && continue        # needs XFCE's Thunar
+        case $g in
+            claude) desc="Claude Code helpers: c (Claude in tmux), claude-remote (Remote Control in the background), claude-done (finished-task notification)" ;;
+            quest)  desc="Quest/adb tools: working adb on Quest, find the wireless-debugging port, restart a sluggish Quest home, double-click APKs to install, mirror other devices" ;;
+            x11)    desc="Desktop helpers: fix windows that open invisible, toggle the Termux:X11 key bar, Quest apps in the Applications menu" ;;
+            gpu)    desc="GPU launchers: godot-gpu (Godot on the GPU), blender-gpu (Blender 5; needs extra setup, see the README)" ;;
+            vault)  desc="Vault: a password-protected encrypted folder that opens in Thunar" ;;
+        esac
+        echo -e "  ${WHITE}${desc}${NC}"
+        read -p "  Install? (y/N): " a
+        [[ "$a" =~ ^[Yy] ]] && EXTRAS+=("$g")
+    done
+    [ ${#EXTRAS[@]} -gt 0 ] && echo -e "${GREEN}[+] Optional tools: ${EXTRAS[*]}${NC}"
 }
 
 # ============== STEP 1: UPDATE SYSTEM ==============
@@ -645,7 +674,31 @@ EOF
     echo -e "  [+] Set Chromium as the default browser."
 }
 
-# ============== STEP 13: COPY BANNERS AND AUTOSTART ==============
+# ============== STEP 13: OPTIONAL TOOLS ==============
+step_extras() {
+    update_progress
+    echo -e "${PURPLE}[Step ${CURRENT_STEP}/${TOTAL_STEPS}] Optional Tools...${NC}"
+    echo ""
+    if [ -z "$ASSET_DIR" ] || [ ! -f "$ASSET_DIR/tools/install-extras.sh" ]; then
+        echo -e "  [-] Tool files not available ${RED}(skipped)${NC}"
+        return 0
+    fi
+    # Keep a copy so `install-extras` can add groups later.
+    local keep="$HOME/.local/share/termux-linux-vr"
+    if [ "$(cd "$ASSET_DIR" && pwd -P)" != "$(cd "$keep" 2>/dev/null && pwd -P)" ]; then
+        rm -rf "$keep/tools" && mkdir -p "$keep" && cp -r "$ASSET_DIR/tools" "$keep/"
+    fi
+    mkdir -p ~/bin
+    ln -sf "$keep/tools/install-extras.sh" ~/bin/install-extras
+    echo -e "  [+] Installed ~/bin/install-extras (add tool groups any time)"
+    if [ ${#EXTRAS[@]} -eq 0 ]; then
+        echo -e "  [*] No optional tools chosen."
+        return 0
+    fi
+    bash "$keep/tools/install-extras.sh" "${EXTRAS[@]}"
+}
+
+# ============== STEP 14: COPY BANNERS AND AUTOSTART ==============
 step_banners()
 {
     update_progress
@@ -688,6 +741,9 @@ COMPLETE
     if [ "$PATCH_X11" == "yes" ]; then
         echo "    - Bigger Termux:X11 window (re-run patch-termux-x11 after X11 updates)"
     fi
+    if [ ${#EXTRAS[@]} -gt 0 ]; then
+        echo "    - Optional tools: ${EXTRAS[*]} (more: install-extras)"
+    fi
     if [ "$GPU_DRIVER" == "virgl" ]; then
         echo "    - GPU Hardware Acceleration Enabled (VirGL -> Adreno, GLES 3.2)"
     else
@@ -719,6 +775,7 @@ main() {
     step_x11_patch
     step_launchers
     step_shortcuts
+    step_extras
     step_banners
     
     show_completion

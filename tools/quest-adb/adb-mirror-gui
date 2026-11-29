@@ -1,0 +1,90 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Desktop front end for adb-mirror.
+#   adb-mirror-gui            -> menu of every adb device advertising on the Wi-Fi (mDNS)
+#   adb-mirror-gui NAME       -> connect straight to NAME (from ~/.config/adb-names), no dialog
+# If a device rejects us (not paired / pairing expired), offers to pair with a code.
+# Names file: "SERIAL Name" per line. Unknown devices show by serial.
+NAMES="$HOME/.config/adb-names"; LOG="$HOME/.cache/adb-mirror.log"; mkdir -p "$HOME/.cache"
+ADB="$HOME/bin/adb-quest"; [ -x "$ADB" ] || ADB=adb
+T="Mirror"
+
+name_of() { awk -v s="$1" '$1==s {$1=""; sub(/^ /,""); print; exit}' "$NAMES" 2>/dev/null; }
+serial_of() { awk -v n="$1" '{s=$1; $1=""; sub(/^ /,""); if (tolower($0)==tolower(n)) {print s; exit}}' "$NAMES" 2>/dev/null; }
+myip() { python3 -c 'import socket;u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);u.connect(("224.0.0.251",5353));print(u.getsockname()[0])' 2>/dev/null; }
+# lines: port ip serial kind   (kind = connect|pairing)
+scan() {
+  "$HOME/bin/adb-port" -a 2>/dev/null | while read -r port ip inst; do
+    s="${inst#adb-}"; kind=connect; [[ "$inst" == *_adb-tls-pairing* ]] && kind=pairing
+    s="${s%%._adb-tls-*}"; [[ "$s" == *-??????* ]] && s="${s%-*}"
+    echo "$port $ip $s $kind"
+  done
+}
+err() { zenity --error --title="$T" --width=420 --text="$1"; }
+
+pair() { # ip name
+  local ip="$1" name="$2" code pport
+  code="$(zenity --entry --title="Pair $name" --width=420 \
+    --text="$name isn't paired with this device (or the pairing expired).\n\nOn $name: Developer options › Wireless debugging ›\n<b>Pair device with pairing code</b>, then type the 6-digit code here.\nKeep that pairing screen open.")" || return 1
+  code="$(echo "$code" | tr -cd 0-9)"; [ -n "$code" ] || return 1
+  for i in 1 2 3; do
+    pport="$(scan | awk -v ip="$ip" '$2==ip && $4=="pairing" {print $1; exit}')"; [ -n "$pport" ] && break
+  done
+  [ -n "$pport" ] || { err "Couldn't find $name's pairing port.\nIs the \"Pair device with pairing code\" screen still open?"; return 1; }
+  OUT="$("$ADB" pair "$ip:$pport" "$code" 2>&1)"
+  case "$OUT" in *Success*|*success*) return 0 ;; esac
+  err "Pairing failed:\n\n$(echo "$OUT" | tail -3 | sed 's/[<>&]/ /g')"; return 1
+}
+
+launch() { # ip:port name  [tries pairing once on rejection]
+  local addr="$1" name="$2" save="" pid rc
+  save="$HOME/.config/adb-mirror/$name.last"
+  MIRROR_SAVE="$save" "$HOME/bin/adb-mirror" "$addr" "$name" >"$LOG" 2>&1 &
+  pid=$!
+  for i in $(seq 1 15); do
+    sleep 1
+    kill -0 "$pid" 2>/dev/null && continue
+    wait "$pid"; rc=$?
+    [ "$rc" = 0 ] && return 0
+    if [ "$rc" = 3 ] || grep -q "failed to connect" "$LOG"; then
+      if [ -z "$PAIRED_ONCE" ]; then
+        PAIRED_ONCE=1; pair "${addr%:*}" "$name" || return 1
+        launch "$addr" "$name"; return
+      fi
+    fi
+    err "Couldn't start the mirror for $name (code $rc):\n\n$(tail -6 "$LOG" | sed 's/[<>&]/ /g')"
+    return 1
+  done
+}
+
+manual() { # prefill
+  local a; a="$(zenity --entry --title="$T" --width=380 \
+    --text="Couldn't find it on the network automatically.\nIP:port from Settings › Developer options › Wireless debugging:" \
+    --entry-text="$1")" || exit 0
+  a="$(echo "$a" | tr -d ' ')"; [[ "$a" =~ ^[0-9.]+:[0-9]+$ ]] || exit 0
+  echo "$a"
+}
+
+if [ -n "$1" ]; then                       # direct mode, e.g. "Phone"
+  NAME="$1"; S="$(serial_of "$NAME")"; T="$NAME mirror"
+  A="$(scan | awk -v s="$S" '$3==s && $4=="connect" {print $2":"$1; exit}')"
+  if [ -z "$A" ]; then
+    PRE=""; [ -s "$HOME/.config/adb-mirror/$NAME.last" ] && PRE="$(cat "$HOME/.config/adb-mirror/$NAME.last")"
+    A="$(manual "$PRE")"
+  fi
+  launch "$A" "$NAME"; exit
+fi
+
+ME="$(myip)"
+ROWS=()
+while read -r port ip s kind; do
+  [ "$kind" = connect ] && [ "$ip" != "$ME" ] || continue
+  n="$(name_of "$s")"; ROWS+=("${n:-$s}" "$ip:$port" "$s")
+done < <(scan | sort -u)
+ROWS+=("Enter address…" "" "")
+PICK="$(zenity --list --title="$T" --width=520 --height=320 \
+  --text="Devices with Wireless debugging on, on this Wi-Fi:" \
+  --column=Device --column=Address --column=Serial --print-column=ALL --separator='|' "${ROWS[@]}")" || exit 0
+IFS='|' read -r N A S <<<"$PICK"
+[ -n "$A" ] || A="$(manual "")"
+[ -n "$A" ] || exit 0
+launch "$A" "${N:-Mirror}"

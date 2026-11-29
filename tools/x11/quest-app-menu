@@ -1,0 +1,662 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""Build an XFCE "Quest" submenu with a shortcut for every launchable Android app.
+
+Run it again any time to pick up new apps and drop uninstalled ones.
+Icons are pulled out of each APK (raster, adaptive-icon or vector drawable);
+apps without a usable icon get a generated letter tile.
+"""
+import colorsys, hashlib, html, os, re, subprocess, sys, tempfile, zipfile
+
+HOME = os.path.expanduser("~")
+PREFIX = os.environ.get("PREFIX", "/data/data/com.termux/files/usr")
+APPS_DIR = os.path.join(HOME, ".local/share/applications")
+ICON_DIR = os.path.join(HOME, ".local/share/icons/quest-apps")
+DIRS_DIR = os.path.join(HOME, ".local/share/desktop-directories")
+MENU_FILE = os.path.join(HOME, ".config/menus/applications-merged/quest-apps.menu")
+DESKTOP_PREFIX = "quest-app-"       # every generated .desktop file starts with this
+CATEGORY = "X-QuestApp"
+EXTRA_CATEGORY = "X-QuestAppExtra"  # secondary activities -> "More activities" submenu
+AM = os.path.join(PREFIX, "bin/am")
+SELF = os.path.realpath(__file__)
+SIZE = 128                         # final icon size in px
+LAYER = 432                        # adaptive layer render size (108dp * 4)
+
+
+def run(*cmd):
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          text=True, errors="replace").stdout
+
+
+def run_bytes(*cmd):
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+
+
+# ---------------------------------------------------------------- app list
+def launchable_activities():
+    acts = []
+    for cat in ("android.intent.category.LAUNCHER", "com.oculus.intent.category.VR"):
+        out = run("cmd", "package", "query-activities", "--brief", "--user", "0",
+                  "-a", "android.intent.action.MAIN", "-c", cat)
+        for line in out.splitlines():
+            m = re.match(r"^\s+([\w.]+)/([\w.$]+)\s*$", line)
+            if m and (m.group(1), m.group(2)) not in acts:
+                acts.append((m.group(1), m.group(2)))
+    return acts
+
+
+# Hidden system screens: real, working activities Meta doesn't tag as LAUNCHER, so the
+# scan above misses them. Matched by class name (not package) so they're still found if
+# Meta moves them to another package on a different Quest / OS version.
+#   (class-name regex, menu label, drawable name to use as glyph, tile colour)
+HIDDEN_SCREENS = [
+    (r"\.panelapp\.library\.LibraryActivity$", "Library (classic)",
+     "anytime_bar_icon_library", "#1c6ef2"),
+]
+
+
+def hidden_screens():
+    """[(pkg, act, label, glyph, colour)] for every HIDDEN_SCREENS entry present."""
+    found, seen = [], set()
+    for cat in ("android.intent.category.INFO", "com.oculus.intent.category.2D",
+                "android.intent.category.DEFAULT"):
+        out = run("cmd", "package", "query-activities", "--brief", "--user", "0",
+                  "-a", "android.intent.action.MAIN", "-c", cat)
+        for line in out.splitlines():
+            m = re.match(r"^\s+([\w.]+)/([\w.$]+)\s*$", line)
+            if not m:
+                continue
+            pkg, act = m.groups()
+            full = pkg + act if act.startswith(".") else act
+            for rx, label, glyph, colour in HIDDEN_SCREENS:
+                if re.search(rx, full) and (pkg, act) not in seen:
+                    seen.add((pkg, act))
+                    found.append((pkg, act, label, glyph, colour))
+    return found
+
+
+def glyph_icon(apk, drawable, colour, label, key, dst):
+    """Render a named drawable from apk as a white glyph on a rounded colour tile."""
+    out = run("aapt2", "dump", "resources", apk)
+    m = re.search(r"resource (0x[0-9a-f]{8}) drawable/" + re.escape(drawable) + r"\b", out)
+    if m:
+        with tempfile.TemporaryDirectory() as tmp:
+            res = Res(apk)
+            p, _ = render_drawable(res, "@" + m.group(1), Ctx(tmp))
+            if p:
+                g = SIZE * 56 // 100
+                tile = os.path.join(tmp, "tile.png")
+                if magick("-size", f"{SIZE}x{SIZE}", f"xc:{colour}",
+                          "(", p, "-resize", f"{g}x{g}", "-fill", "white", "-colorize", "100", ")",
+                          "-gravity", "center", "-composite", tile) and round_corners(tile, dst):
+                    return "glyph"
+    letter_tile(label, key, dst)
+    return "letter"
+
+
+def apk_paths(pkg):
+    return [l[8:] for l in run("pm", "path", pkg).splitlines() if l.startswith("package:")]
+
+
+def badging(apk):
+    out = run("aapt", "dump", "badging", apk)
+    label = icon = act_label = ""
+    for line in out.splitlines():
+        if line.startswith("application-label:") and not label:
+            label = line.split(":", 1)[1].strip()[1:-1]
+        elif line.startswith("launchable-activity:") and not act_label:
+            m = re.search(r"label='([^']*)'", line)
+            act_label = m.group(1) if m else ""
+        elif line.startswith("application:"):
+            m = re.search(r"icon='([^']*)'", line)
+            icon = m.group(1) if m else ""
+    return label or act_label, icon
+
+
+GENERIC = {"android", "quest", "vr", "oculus", "app", "meta", "release", "debug"}
+
+
+def pkg_name(pkg):
+    """Readable fallback name from a package id, e.g. VirtualDesktop.Android -> VirtualDesktop."""
+    parts = [p for p in pkg.split(".") if p.lower() not in GENERIC] or pkg.split(".")
+    return parts[-1]
+
+
+# ---------------------------------------------------------------- resources
+class Res:
+    """Parsed `aapt2 dump resources` for one APK: id -> [(config, kind, value)]."""
+
+    def __init__(self, apk):
+        self.apk = apk
+        self.by_id, self.by_file = {}, {}
+        cur = None
+        for line in run("aapt2", "dump", "resources", apk).splitlines():
+            m = re.match(r"^\s+resource (0x[0-9a-f]{8}) ", line)
+            if m:
+                cur = self.by_id.setdefault(m.group(1), [])
+                cur_id = m.group(1)
+                continue
+            if cur is None:
+                continue
+            m = re.match(r'^\s+\(([^)]*)\) (?:\(file\) (\S+)|"(\S+\.(?:xml|png|webp|jpg))"\s*$)', line)
+            if m:
+                path = m.group(2) or m.group(3)
+                cur.append((m.group(1), "file", path))
+                self.by_file.setdefault(path, cur_id)
+                continue
+            m = re.match(r"^\s+\(([^)]*)\) (#[0-9a-fA-F]+)\s*$", line)
+            if m:
+                cur.append((m.group(1), "color", m.group(2)))
+                continue
+            m = re.match(r"^\s+\(([^)]*)\) @(0x[0-9a-f]{8})", line)
+            if m:
+                cur.append((m.group(1), "ref", m.group(2)))
+
+    def read(self, path):
+        try:
+            with zipfile.ZipFile(self.apk) as z:
+                return z.read(path)
+        except Exception:
+            return None
+
+    def color(self, value, depth=0):
+        """Resolve '#..' or '@0x..' to an SVG rgba() string, or None."""
+        if not value or depth > 5:
+            return None
+        if value.startswith("#"):
+            return argb(value)
+        if value.startswith("@"):
+            for cfg, kind, v in self.by_id.get(value[1:], []):
+                if kind == "color":
+                    return argb(v)
+                if kind == "ref":
+                    return self.color("@" + v, depth + 1)
+        return None
+
+
+DENS = {"ldpi": 120, "mdpi": 160, "tvdpi": 213, "hdpi": 240, "xhdpi": 320,
+        "xxhdpi": 480, "xxxhdpi": 640, "nodpi": 1, "": 2, "anydpi": 0}
+
+
+def density(cfg):
+    for part in cfg.split("-"):
+        if part in DENS:
+            return DENS[part]
+    return 2
+
+
+def argb(s):
+    h = s.lstrip("#")
+    if len(h) in (3, 4):
+        h = "".join(c * 2 for c in h)
+    if len(h) == 6:
+        h = "ff" + h
+    if len(h) != 8:
+        return None
+    a, r, g, b = (int(h[i:i + 2], 16) for i in range(0, 8, 2))
+    return f"rgba({r},{g},{b},{a / 255:.3f})"
+
+
+# ---------------------------------------------------------------- xml + vector
+def xmltree(res, path):
+    """Parse `aapt2 dump xmltree` into nested dicts {tag, attrs, kids}."""
+    out = run("aapt2", "dump", "xmltree", "--file", path, res.apk)
+    root = {"tag": "#root", "attrs": {}, "kids": []}
+    stack = [(-1, root)]
+    for line in out.splitlines():
+        ind = len(line) - len(line.lstrip())
+        s = line.strip()
+        if s.startswith("E: "):
+            node = {"tag": s[3:].split(" ")[0], "attrs": {}, "kids": []}
+            while stack[-1][0] >= ind:
+                stack.pop()
+            stack[-1][1]["kids"].append(node)
+            stack.append((ind, node))
+        elif s.startswith("A: "):
+            m = re.match(r"A: (?:\S*:)?(\w+)(?:\(0x[0-9a-f]+\))?=(.*)$", s)
+            if m:
+                v = m.group(2)
+                r = re.search(r'\(Raw: "(.*)"\)$', v)
+                if r:
+                    v = r.group(1)
+                elif v.startswith('"') and v.endswith('"'):
+                    v = v[1:-1]
+                stack[-1][1]["attrs"][m.group(1)] = v
+    return root["kids"][0] if root["kids"] else None
+
+
+def num(v, default=0.0):
+    try:
+        return float(re.match(r"-?[\d.]+(e-?\d+)?", v).group(0))
+    except Exception:
+        return default
+
+
+def vector_to_svg(res, node):
+    a = node["attrs"]
+    vw, vh = num(a.get("viewportWidth", "24"), 24), num(a.get("viewportHeight", "24"), 24)
+    defs, n = [], [0]
+
+    def gradient(g):
+        a = g["attrs"]
+        stops = [(num(i["attrs"].get("offset", "0")), res.color(i["attrs"].get("color")))
+                 for i in g["kids"] if i["tag"] == "item"]
+        if not stops:
+            cols = [res.color(a.get(k)) for k in ("startColor", "centerColor", "endColor")]
+            stops = [(o, c) for o, c in zip((0, 0.5, 1), cols) if c]
+            if len(stops) == 2:
+                stops = [(0, stops[0][1]), (1, stops[1][1])]
+        stops = [(o, c) for o, c in stops if c]
+        if not stops:
+            return None
+        n[0] += 1
+        gid = f"g{n[0]}"
+        st = "".join(f'<stop offset="{o}" stop-color="{c}"/>' for o, c in stops)
+        if a.get("type") in ("1", "radial"):
+            defs.append(f'<radialGradient id="{gid}" gradientUnits="userSpaceOnUse" '
+                        f'cx="{num(a.get("centerX", "0"))}" cy="{num(a.get("centerY", "0"))}" '
+                        f'r="{num(a.get("gradientRadius", "1"), 1)}">{st}</radialGradient>')
+        elif a.get("type") in ("2", "sweep"):
+            return stops[0][1]
+        else:
+            defs.append(f'<linearGradient id="{gid}" gradientUnits="userSpaceOnUse" '
+                        f'x1="{num(a.get("startX", "0"))}" y1="{num(a.get("startY", "0"))}" '
+                        f'x2="{num(a.get("endX", "0"))}" y2="{num(a.get("endY", "0"))}">{st}</linearGradient>')
+        return f"url(#{gid})"
+
+    def paint(attrs, key, kids):
+        v = attrs.get(key)
+        c = res.color(v)
+        if c is None and v and v.startswith("@"):   # reference to a compiled gradient file
+            for cfg, kind, path in res.by_id.get(v[1:], []):
+                if kind == "file" and path.endswith(".xml"):
+                    g = xmltree(res, path)
+                    if g and g["tag"] == "gradient":
+                        c = gradient(g)
+                    break
+        if c is None:   # gradient defined inline via aapt:attr
+            for k in kids:
+                if k["tag"] == "aapt:attr" and k["attrs"].get("name", "").endswith(key):
+                    for g in k["kids"]:
+                        if g["tag"] == "gradient":
+                            c = gradient(g)
+        return c
+
+    def walk(nd):
+        parts = []
+        clip = None
+        for k in nd["kids"]:
+            t, at = k["tag"], k["attrs"]
+            if t == "group":
+                px, py = num(at.get("pivotX", "0")), num(at.get("pivotY", "0"))
+                tx, ty = num(at.get("translateX", "0")), num(at.get("translateY", "0"))
+                sx, sy = num(at.get("scaleX", "1"), 1), num(at.get("scaleY", "1"), 1)
+                rot = num(at.get("rotation", "0"))
+                tr = (f"translate({tx + px},{ty + py}) rotate({rot}) "
+                      f"scale({sx},{sy}) translate({-px},{-py})")
+                parts.append(f'<g transform="{tr}">{walk(k)}</g>')
+            elif t == "clip-path" and at.get("pathData"):
+                n[0] += 1
+                clip = f"c{n[0]}"
+                defs.append(f'<clipPath id="{clip}"><path d="{html.escape(at["pathData"])}"/></clipPath>')
+            elif t == "path" and at.get("pathData"):
+                fill = paint(at, "fillColor", k["kids"])
+                stroke = paint(at, "strokeColor", k["kids"])
+                st = [f'd="{html.escape(at["pathData"])}"', f'fill="{fill or "none"}"']
+                if "fillAlpha" in at:
+                    st.append(f'fill-opacity="{num(at["fillAlpha"], 1)}"')
+                if at.get("fillType") in ("1", "evenOdd"):
+                    st.append('fill-rule="evenodd"')
+                if stroke:
+                    st.append(f'stroke="{stroke}" stroke-width="{num(at.get("strokeWidth", "0"))}"')
+                    if "strokeAlpha" in at:
+                        st.append(f'stroke-opacity="{num(at["strokeAlpha"], 1)}"')
+                    cap = {"1": "round", "2": "square"}.get(at.get("strokeLineCap"))
+                    join = {"1": "round", "2": "bevel"}.get(at.get("strokeLineJoin"))
+                    if cap:
+                        st.append(f'stroke-linecap="{cap}"')
+                    if join:
+                        st.append(f'stroke-linejoin="{join}"')
+                parts.append(f'<path {" ".join(st)}/>')
+        body = "".join(parts)
+        return f'<g clip-path="url(#{clip})">{body}</g>' if clip else body
+
+    body = walk(node)
+    alpha = num(a.get("alpha", "1"), 1)
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {vw} {vh}" '
+            f'width="{LAYER}" height="{LAYER}" preserveAspectRatio="none">'
+            f'<defs>{"".join(defs)}</defs><g opacity="{alpha}">{body}</g></svg>')
+
+
+# ---------------------------------------------------------------- icon rendering
+class Ctx:
+    def __init__(self, tmp):
+        self.tmp, self.n = tmp, 0
+
+    def name(self, ext):
+        self.n += 1
+        return os.path.join(self.tmp, f"{self.n}.{ext}")
+
+
+def magick(*args):
+    return subprocess.run(["magick", *args], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
+FRAMEWORK_COLORS = {"@0x0106000b": "#ffffffff", "@0x0106000c": "#ff000000",
+                    "@0x0106000d": "#00000000"}
+
+
+def best_raster(res, rid):
+    files = [(density(c), v) for c, k, v in res.by_id.get(rid, [])
+             if k == "file" and re.search(r"\.(png|webp|jpg)$", v)]
+    return max(files)[1] if files else None
+
+
+def render_drawable(res, ref, ctx, depth=0):
+    """Render a drawable/colour reference to a LAYERxLAYER png. Returns (path, kind)."""
+    if depth > 4 or not ref:
+        return None, None
+    if ref.startswith("@0x01"):   # framework resource: only plain colours matter here
+        ref = FRAMEWORK_COLORS.get(ref, "#ffffffff")
+    if ref.startswith("#"):
+        out = ctx.name("png")
+        c = argb(ref)
+        return (out, "color") if c and magick("-size", f"{LAYER}x{LAYER}", f"xc:{c}", out) else (None, None)
+    rid = ref.lstrip("@")
+    entries = res.by_id.get(rid, [])
+    for c, k, v in entries:
+        if k == "color":
+            return render_drawable(res, v, ctx, depth + 1)
+        if k == "ref":
+            return render_drawable(res, "@" + v, ctx, depth + 1)
+    r = best_raster(res, rid)
+    if r:
+        return raster_file(res, r, ctx, LAYER), "raster"
+    xmls = sorted(((density(c), v) for c, k, v in entries if k == "file" and v.endswith(".xml")),
+                  reverse=True)
+    for _, path in xmls:
+        p, kind = render_xml(res, path, ctx, depth)
+        if p:
+            return p, kind
+    return None, None
+
+
+def raster_file(res, path, ctx, size):
+    data = res.read(path)
+    if not data:
+        return None
+    src = ctx.name(path.rsplit(".", 1)[-1])
+    with open(src, "wb") as f:
+        f.write(data)
+    out = ctx.name("png")
+    ok = magick(src, "-background", "none", "-resize", f"{size}x{size}!", out)
+    return out if ok else None
+
+
+def render_xml(res, path, ctx, depth):
+    return render_node(res, xmltree(res, path), ctx, depth)
+
+
+def render_node(res, node, ctx, depth):
+    if not node:
+        return None, None
+    t, a = node["tag"], node["attrs"]
+    if t == "vector":
+        svg = ctx.name("svg")
+        with open(svg, "w") as f:
+            f.write(vector_to_svg(res, node))
+        out = ctx.name("png")
+        ok = subprocess.run(["rsvg-convert", "-w", str(LAYER), "-h", str(LAYER), "-o", out, svg],
+                            stderr=subprocess.DEVNULL).returncode == 0
+        return (out, "vector") if ok else (None, None)
+    if t in ("bitmap", "nine-patch") and a.get("src"):
+        return render_drawable(res, a["src"], ctx, depth + 1)
+    if t == "inset":
+        inner, kind = render_drawable(res, a.get("drawable"), ctx, depth + 1)
+        if not inner:
+            return None, None
+        ins = a.get("inset", "0")
+        frac = (num(ins) if num(ins) < 1 else num(ins) / 100) if ins.endswith("%") else (num(ins) / 108 if "dp" in ins else 0)
+        frac = min(max(frac, 0), 0.4)
+        inner_size = int(LAYER * (1 - 2 * frac))
+        out = ctx.name("png")
+        ok = magick(inner, "-resize", f"{inner_size}x{inner_size}!", "-background", "none",
+                    "-gravity", "center", "-extent", f"{LAYER}x{LAYER}", out)
+        return (out, kind) if ok else (None, None)
+    if t == "shape":
+        for k in node["kids"]:
+            if k["tag"] == "solid" and k["attrs"].get("color"):
+                c = res.color(k["attrs"]["color"])
+                out = ctx.name("png")
+                if c and magick("-size", f"{LAYER}x{LAYER}", f"xc:{c}", out):
+                    return out, "color"
+    if t == "layer-list":
+        layers = [render_drawable(res, k["attrs"].get("drawable"), ctx, depth + 1)[0]
+                  for k in node["kids"] if k["tag"] == "item"]
+        layers = [l for l in layers if l]
+        if layers:
+            out = ctx.name("png")
+            args = [layers[0]]
+            for l in layers[1:]:
+                args += [l, "-composite"]
+            if magick(*args, out):
+                return out, "vector"
+    if t == "adaptive-icon":
+        return render_adaptive(res, node, ctx, depth)
+    return None, None
+
+
+def render_adaptive(res, node, ctx, depth):
+    layers = {}
+    for k in node["kids"]:
+        if k["tag"] in ("background", "foreground"):
+            ref = k["attrs"].get("drawable")
+            p = None
+            if ref:
+                p, _ = render_drawable(res, ref, ctx, depth + 1)
+            elif k["kids"]:   # drawable given inline as a child element
+                p, _ = render_node(res, k["kids"][0], ctx, depth + 1)
+            layers[k["tag"]] = p
+    if not layers.get("foreground") and not layers.get("background"):
+        return None, None
+    out = ctx.name("png")
+    bg = layers.get("background")
+    args = [bg] if bg else ["-size", f"{LAYER}x{LAYER}", "xc:white"]
+    if layers.get("foreground"):
+        args += [layers["foreground"], "-composite"]
+    crop = LAYER * 72 // 108
+    off = (LAYER - crop) // 2
+    ok = magick(*args, "-crop", f"{crop}x{crop}+{off}+{off}", "+repage", out)
+    return (out, "adaptive") if ok else (None, None)
+
+
+def round_corners(src, dst):
+    r = SIZE * 22 // 100
+    return magick(src, "-resize", f"{SIZE}x{SIZE}", "-background", "none", "-gravity", "center",
+                  "-extent", f"{SIZE}x{SIZE}",
+                  "(", "-size", f"{SIZE}x{SIZE}", "xc:none", "-fill", "white",
+                  "-draw", f"roundrectangle 0,0 {SIZE - 1},{SIZE - 1} {r},{r}", ")",
+                  "-compose", "DstIn", "-composite", dst)
+
+
+def letter_tile(label, pkg, dst):
+    h = int(hashlib.md5(pkg.encode()).hexdigest()[:6], 16) / 0xFFFFFF
+    r, g, b = (int(x * 255) for x in colorsys.hls_to_rgb(h, 0.42, 0.55))
+    letter = next((ch for ch in label if ch.isalnum()), "?").upper()
+    tmp = dst + ".tmp.png"
+    ok = magick("-size", f"{SIZE}x{SIZE}", f"xc:rgb({r},{g},{b})", "-fill", "white",
+                "-gravity", "center", "-pointsize", str(SIZE * 6 // 10), "-annotate", "+0+0",
+                letter, tmp) and round_corners(tmp, dst)
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    return ok
+
+
+def make_icon(pkg, label, apks, icon_path, dst):
+    """Write dst; returns the icon source kind."""
+    with tempfile.TemporaryDirectory() as tmp:
+        ctx = Ctx(tmp)
+        if icon_path:
+            res = Res(apks[0])
+            rid = res.by_file.get(icon_path)
+            p, kind = None, None
+            if rid:
+                r = best_raster(res, rid)
+                if r:
+                    p, kind = raster_file(res, r, ctx, 256), "raster"
+                else:
+                    p, kind = render_drawable(res, "@" + rid, ctx)
+            elif re.search(r"\.(png|webp|jpg)$", icon_path):
+                p, kind = raster_file(res, icon_path, ctx, 256), "raster"
+            if not p:   # density splits can hold the rasters
+                for split in apks[1:]:
+                    sres = Res(split)
+                    r = best_raster(sres, rid) if rid else None
+                    if r:
+                        p, kind = raster_file(sres, r, ctx, 256), "raster"
+                        break
+            if p:
+                if kind == "raster":
+                    ok = magick(p, "-resize", f"{SIZE}x{SIZE}", dst)
+                else:
+                    ok = round_corners(p, dst)
+                if ok:
+                    return kind
+    letter_tile(label, pkg, dst)
+    return "letter"
+
+
+# ---------------------------------------------------------------- output files
+def desktop_escape(s):
+    return s.replace("\\", "\\\\").replace("\n", " ").replace("\r", " ")
+
+
+def write_desktop(path, name, exec_, icon, comment, category=CATEGORY):
+    with open(path, "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nVersion=1.0\n"
+                f"Name={desktop_escape(name)}\n"
+                f"Comment={desktop_escape(comment)}\n"
+                f"Exec={exec_}\nIcon={icon}\nTerminal=false\n"
+                f"Categories={category};\n")
+
+
+def write_menu_files():
+    os.makedirs(DIRS_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(MENU_FILE), exist_ok=True)
+    with open(os.path.join(DIRS_DIR, "quest-apps.directory"), "w") as f:
+        f.write("[Desktop Entry]\nType=Directory\nName=Quest\n"
+                "Comment=Android apps installed on this headset\nIcon=input-gaming\n")
+    with open(os.path.join(DIRS_DIR, "quest-apps-extra.directory"), "w") as f:
+        f.write("[Desktop Entry]\nType=Directory\nName=More activities\n"
+                "Comment=Secondary launchable activities of Quest apps\nIcon=folder\n")
+    with open(MENU_FILE, "w") as f:
+        f.write('<!DOCTYPE Menu PUBLIC "-//freedesktop//DTD Menu 1.0//EN"\n'
+                '"http://www.freedesktop.org/standards/menu-spec/menu-1.0.dtd">\n'
+                "<Menu>\n  <Name>Applications</Name>\n  <Menu>\n    <Name>Quest</Name>\n"
+                "    <Directory>quest-apps.directory</Directory>\n"
+                f"    <Include><Category>{CATEGORY}</Category></Include>\n"
+                "    <Menu>\n      <Name>More activities</Name>\n"
+                "      <Directory>quest-apps-extra.directory</Directory>\n"
+                f"      <Include><Category>{EXTRA_CATEGORY}</Category></Include>\n"
+                "    </Menu>\n"
+                "  </Menu>\n</Menu>\n")
+
+
+def main():
+    force = "--force" in sys.argv
+    os.makedirs(APPS_DIR, exist_ok=True)
+    os.makedirs(ICON_DIR, exist_ok=True)
+
+    acts = launchable_activities()
+    if not acts:
+        sys.exit("No launchable activities found (is `cmd package` working?)")
+    per_pkg = {}
+    for pkg, act in acts:
+        per_pkg.setdefault(pkg, []).append(act)
+
+    stats, written = {}, set()
+    total = len(per_pkg)
+    info = {}
+    for pkg in per_pkg:
+        apks = apk_paths(pkg)
+        if apks:
+            label, icon_path = badging(apks[0])
+            info[pkg] = ((label or "").strip() or pkg_name(pkg), icon_path, apks)
+    counts, hints = {}, {}
+    for pkg, (label, _, _) in info.items():
+        counts[label] = counts.get(label, 0) + 1
+        key = (label, pkg_name(pkg))
+        hints[key] = hints.get(key, 0) + 1
+    for i, (pkg, pacts) in enumerate(sorted(per_pkg.items()), 1):
+        if pkg not in info:
+            continue
+        label, icon_path, apks = info[pkg]
+        if counts[label] > 1:   # same name twice: add a short package hint
+            hint = pkg_name(pkg) if hints[(label, pkg_name(pkg))] == 1 else pkg
+            label = f"{label} ({hint})"
+        print(f"\r[{i:3}/{total}] {label[:40]:<40}", end="", flush=True)
+
+        icon = os.path.join(ICON_DIR, pkg + ".png")
+        stamp = icon + ".src"
+        src_id = apks[0] + ":" + str(int(os.path.getmtime(apks[0])))
+        cached = os.path.exists(icon) and os.path.exists(stamp) and open(stamp).read() == src_id
+        if cached and not force:
+            kind = "cached"
+        else:
+            kind = make_icon(pkg, label, apks, icon_path, icon)
+            with open(stamp, "w") as f:
+                f.write(src_id)
+        stats[kind] = stats.get(kind, 0) + 1
+
+        # first activity (LAUNCHER category is queried first) is the main entry
+        for n, act in enumerate(pacts):
+            full = act if not act.startswith(".") else pkg + act
+            short = full.rsplit(".", 1)[-1]
+            name = label if n == 0 else f"{label}: {short}"
+            comp = f"{pkg}/{act}".replace("$", "$$")
+            safe = re.sub(r"[^\w.-]", "_", pkg if n == 0 else f"{pkg}-{short}")
+            fname = DESKTOP_PREFIX + safe + ".desktop"
+            write_desktop(os.path.join(APPS_DIR, fname), name,
+                          f"{AM} start -n {comp}", icon, f"{pkg}/{act}",
+                          CATEGORY if n == 0 else EXTRA_CATEGORY)
+            written.add(fname)
+
+    # hidden system screens (see HIDDEN_SCREENS)
+    for pkg, act, label, glyph, colour in hidden_screens():
+        apks = apk_paths(pkg)
+        if not apks:
+            continue
+        short = act.rsplit(".", 1)[-1]
+        key = re.sub(r"[^\w.-]", "_", f"{pkg}-{short}")
+        icon = os.path.join(ICON_DIR, "hidden-" + key + ".png")
+        stamp = icon + ".src"
+        src_id = apks[0] + ":" + str(int(os.path.getmtime(apks[0]))) + ":" + glyph + colour
+        if force or not (os.path.exists(icon) and os.path.exists(stamp)
+                         and open(stamp).read() == src_id):
+            glyph_icon(apks[0], glyph, colour, label, key, icon)
+            with open(stamp, "w") as f:
+                f.write(src_id)
+        fname = DESKTOP_PREFIX + "hidden-" + key + ".desktop"
+        comp = f"{pkg}/{act}".replace("$", "$$")
+        write_desktop(os.path.join(APPS_DIR, fname), label, f"{AM} start -n {comp}", icon,
+                      f"Hidden system screen: {pkg}/{act}")
+        written.add(fname)
+
+    # refresh entry inside the submenu
+    fname = DESKTOP_PREFIX + "zz-refresh.desktop"
+    write_desktop(os.path.join(APPS_DIR, fname), "↻ Refresh Quest apps",
+                  f"{SELF}", "view-refresh", "Rescan installed Android apps")
+    written.add(fname)
+
+    removed = 0
+    for f in os.listdir(APPS_DIR):
+        if f.startswith(DESKTOP_PREFIX) and f.endswith(".desktop") and f not in written:
+            os.remove(os.path.join(APPS_DIR, f))
+            removed += 1
+    write_menu_files()
+    print(f"\r{len(written) - 1} shortcuts for {total} apps, {removed} stale removed. "
+          f"Icons: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
+
+
+if __name__ == "__main__":
+    main()

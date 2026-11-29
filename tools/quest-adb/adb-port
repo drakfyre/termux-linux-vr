@@ -1,0 +1,79 @@
+#!/data/data/com.termux/files/usr/bin/python3
+# Find this device's wireless-debugging port the way Quest Games Optimizer does:
+# adbd advertises _adb-tls-connect._tcp over mDNS. Prints the port(s).
+# Usage: adb-port [-a] [-n]   (-a: also show pairing service + instance names, all devices)
+# Drops stale ports (adbd keeps advertising old ones after a toggle: we test-connect to our own).
+# If ~/bin/wifi-adb exists (optional helper, not included yet) and Wireless debugging is off,
+# it turns it on first and waits for the port. -n: don't turn it on.
+import socket, struct, sys, time
+def qname(n): return b''.join(bytes([len(p)])+p.encode() for p in n.split('.'))+b'\0'
+def rname(b,o):
+    parts=[]; jumped=False; end=o
+    while True:
+        l=b[o]
+        if l==0: o+=1; break
+        if l&0xC0==0xC0:
+            if not jumped: end=o+2
+            o=((l&0x3F)<<8)|b[o+1]; jumped=True; continue
+        parts.append(b[o+1:o+1+l].decode(errors='replace')); o+=1+l
+    return '.'.join(parts), (end if jumped else o)
+svcs=['_adb-tls-connect._tcp.local','_adb-tls-pairing._tcp.local']
+q=struct.pack('>6H',0,0,len(svcs),0,0,0)+b''.join(qname(s)+struct.pack('>HH',12,0x8001) for s in svcs)
+import os, subprocess
+def query(tries=3):
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM,socket.IPPROTO_UDP)
+    s.setsockopt(socket.IPPROTO_IP,socket.IP_MULTICAST_TTL,255)
+    s.settimeout(0.3); found={}
+    for _ in range(tries):
+        try: s.sendto(q,('224.0.0.251',5353))
+        except OSError as e: print('send:',e,file=sys.stderr)
+        t=time.time()+1
+        while time.time()<t:
+            try: b,a=s.recvfrom(9000)
+            except socket.timeout: continue
+            try:
+                qd,an,ns,ar=struct.unpack('>4H',b[4:12]); o=12
+                for _ in range(qd): _,o=rname(b,o); o+=4
+                for _ in range(an+ns+ar):
+                    n,o=rname(b,o); ty,_,_,ln=struct.unpack('>HHIH',b[o:o+10]); o+=10
+                    if ty==33:
+                        port=struct.unpack('>H',b[o+4:o+6])[0]
+                        found[(n,a[0])]=port
+                    o+=ln
+            except Exception: pass
+        if found: break
+    return found
+def myip():
+    try:
+        u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); u.connect(('224.0.0.251',5353)); return u.getsockname()[0]
+    except OSError: return None
+def alive(port):
+    c=socket.socket(); c.settimeout(0.5)
+    try: c.connect(('127.0.0.1',port)); return True
+    except OSError: return False
+    finally: c.close()
+me=myip()
+def mine(found):
+    # this device's live connect ports (stale advertisements refuse connections)
+    return {k:v for k,v in found.items() if k[1]==me and '_adb-tls-connect' in k[0] and alive(v)}
+found=query()
+WIFI_ADB=os.path.expanduser('~/bin/wifi-adb')
+if '-a' not in sys.argv and '-n' not in sys.argv and not mine(found) and os.access(WIFI_ADB,os.X_OK):
+    st=subprocess.run([WIFI_ADB,'status'],capture_output=True,text=True).stdout.strip()
+    if st=='off':
+        print('Wireless debugging is off; turning it on (wifi-adb on)...',file=sys.stderr)
+        r=subprocess.run([WIFI_ADB,'on'],capture_output=True,text=True)
+        if r.stdout.strip()!='on': print('wifi-adb on failed:',r.stdout.strip(),r.stderr.strip(),file=sys.stderr)
+        else:
+            end=time.time()+20
+            while time.time()<end:
+                found=query(1)
+                if mine(found): break
+            else: print('no live port 20 s after turning it on (Wi-Fi connected? network allowed?)',file=sys.stderr)
+if not found: print('no adb mDNS reply (is Wireless debugging on?)',file=sys.stderr); sys.exit(1)
+if '-a' in sys.argv:
+    for (n,ip),p in found.items(): print(p,ip,n)
+    sys.exit(0)
+live=mine(found) if me and any(ip==me for (_,ip) in found) else {k:v for k,v in found.items() if '_adb-tls-connect' in k[0]}
+if not live: print('only stale ports advertised (Wireless debugging just toggled, or off?)',file=sys.stderr); sys.exit(1)
+for p in sorted(set(live.values())): print(p)

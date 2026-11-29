@@ -1,0 +1,14 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Run Termux's Godot on the Quest's GPU (Adreno) through VirGL + OpenGL ES 3.2.
+# Projects need the Compatibility renderer. Forward+/Mobile need Vulkan, which Horizon OS blocks.
+if ! pgrep -f '^virgl_test_server_android' >/dev/null 2>&1; then
+  virgl_test_server_android >"${TMPDIR:-/data/data/com.termux/files/usr/tmp}/virgl.log" 2>&1 &
+  sleep 1
+fi
+export DISPLAY=${DISPLAY:-:0}
+export GALLIUM_DRIVER=virpipe
+# Mesa 26.3 dropped GLES1 configs; Godot 4.7.2 asks eglChooseConfig without EGL_RENDERABLE_TYPE
+# (default = GLES1) and gets 0 configs. This stand-in libEGL adds ES2|ES3 (src in that dir).
+export LD_LIBRARY_PATH="$HOME/.local/lib/egl-es-fix${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+unset MESA_LOADER_DRIVER_OVERRIDE MESA_GL_VERSION_OVERRIDE TU_DEBUG ZINK_DESCRIPTORS
+exec "${GODOT_BIN:-godot}" --rendering-driver opengl3_es --rendering-method gl_compatibility "$@"

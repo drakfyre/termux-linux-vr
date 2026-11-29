@@ -1,0 +1,53 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# quest-push HOST:PORT SRC_DIR [DEST_DIR]
+# Copies each top-level item of SRC_DIR to DEST_DIR (default /sdcard) on a Quest
+# over wireless adb (native ~/bin/adb-quest).
+# Progress/ETA goes to ~/.quest-push.progress; log to ~/.quest-push.log.
+# FIRST="rel/path1:rel/path2" (relative to SRC) are sent before everything else.
+# Retries with --sync, so a retry skips files that already arrived.
+export PATH="$HOME/.local/lib/adb-quest/bin:$PATH"   # `adb` = adb-quest (also works under timeout)
+TERMUX_HOME=$HOME
+TARGET=$1; SRC=${2%/}; DEST=${3:-/sdcard}
+PROG=$TERMUX_HOME/.quest-push.progress; LOG=$TERMUX_HOME/.quest-push.log
+: > "$LOG"
+reconnect() {  # keep trying until adb lists the device as ready (up to ~2 min)
+  for i in $(seq 1 24); do
+    adb devices | grep -q "^$TARGET[[:space:]]*device" && return 0
+    timeout 10 adb connect "$TARGET" >>"$LOG" 2>&1; sleep 5
+  done; return 1
+}
+reconnect || { echo "Could not connect to $TARGET" > "$PROG"; exit 1; }
+TOTAL=$(du -sk "$SRC" | cut -f1)
+NAMES=$(cd "$SRC" && ls -A | tr '\n' ' ')
+START=$(date +%s)
+
+progress() {
+  while sleep 10; do
+    done_k=$(adb -s "$TARGET" shell "cd '$DEST' && du -sk $NAMES 2>/dev/null" | awk '{s+=$1} END{print s+0}')
+    now=$(date +%s); el=$((now-START)); pct=$((done_k*100/TOTAL))
+    rate=$(( el>0 ? done_k/el : 0 ))
+    eta=$(( rate>0 ? (TOTAL-done_k)/rate : 0 ))
+    bar=$(printf '%*s' $((pct/5)) '' | tr ' ' '#'); bar=$(printf '%-20s' "$bar")
+    printf '[%s] %3d%%  %d/%d MB  %d MB/s  ETA %dm%02ds  (now: %s)\n' \
+      "$bar" "$pct" $((done_k/1024)) $((TOTAL/1024)) $((rate/1024)) $((eta/60)) $((eta%60)) "$CUR" > "$PROG"
+  done
+}
+
+send() {  # send <local path> <remote dir>
+  CUR=$(basename "$1")
+  kill $PP 2>/dev/null; progress & PP=$!
+  adb -s "$TARGET" shell mkdir -p "'$2'" >>"$LOG" 2>&1
+  for try in 1 2 3 4 5; do
+    echo "== $CUR (try $try)" >>"$LOG"
+    adb -s "$TARGET" push --sync "$1" "$2/" >>"$LOG" 2>&1 && return 0
+    sleep 5; reconnect
+  done
+  echo "!! FAILED: $CUR" >>"$LOG"
+}
+IFS=: read -ra FIRSTS <<< "$FIRST"
+for rel in "${FIRSTS[@]}"; do
+  [ -n "$rel" ] && send "$SRC/$rel" "$DEST/$(dirname "$rel")"
+done
+for item in "$SRC"/*; do send "$item" "$DEST"; done
+kill $PP 2>/dev/null
+grep -q FAILED "$LOG" && echo "FINISHED WITH ERRORS (see $LOG)" > "$PROG" || echo "DONE: all of $SRC copied to $DEST" > "$PROG"

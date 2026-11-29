@@ -1,0 +1,20 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# c: Claude Code kept alive in tmux, so closing the terminal doesn't end the session.
+#   c          reattach a detached Claude session, or start a new one
+#   c ARGS...  always a new session; args go to claude (c -c, c --resume)
+# Detach with Ctrl-b then d; `c` brings it back. Several sessions get named claude, claude-2, ...
+# Folder: $CLAUDE_DIR (default ~/ClaudeProjects). Tmux socket: $C_TMUX_SOCKET (default "claude").
+DIR=${CLAUDE_DIR:-$HOME/ClaudeProjects}
+mkdir -p "$DIR" && cd "$DIR" || exit 1
+command -v termux-wake-lock >/dev/null && termux-wake-lock   # stay awake while detached
+[ -n "$TMUX" ] && exec claude "$@"                           # already inside tmux
+T=(tmux -L "${C_TMUX_SOCKET:-claude}")
+if [ $# -eq 0 ]; then
+  s=$("${T[@]}" list-sessions -F '#{session_attached} #{session_name}' 2>/dev/null |
+      awk '$1 == 0 && $2 ~ /^claude/ { print $2; exit }')
+  [ -n "$s" ] && exec "${T[@]}" attach-session -t "=$s"
+fi
+n=claude; i=2
+while "${T[@]}" has-session -t "=$n" 2>/dev/null; do n=claude-$i; i=$((i + 1)); done
+cmd=claude; for a in "$@"; do cmd+=" $(printf %q "$a")"; done
+exec "${T[@]}" new-session -s "$n" -c "$DIR" "$cmd"

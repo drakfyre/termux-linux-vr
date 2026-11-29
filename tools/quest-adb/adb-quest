@@ -1,0 +1,23 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Native Termux adb that works on Quest (no proot).
+# Why stock Termux adb crashes on Quest: the adb binary exports its own host-side
+# __system_property_get. Quest's bionic uses jemalloc, whose init reads a system
+# property -> lands in adb's copy -> `new` -> malloc -> recursive init -> crash
+# before main(). Fix: rename that one exported dynsym string (…_get -> …_geX) in a
+# copy, so libc's lookup falls back to the real one. Re-patched automatically when
+# `pkg upgrade android-tools` changes $PREFIX/bin/adb.
+# Uses the normal key in ~/.android/adbkey. The installer also puts a plain `adb` shim in
+# ~/.local/lib/adb-quest/bin (on PATH via ~/.bashrc), so `adb` just works.
+SRC=$PREFIX/bin/adb
+DIR=$HOME/.local/lib/adb-quest
+BIN=$DIR/adb
+if [ ! -x "$BIN" ] || [ "$(cat $DIR/src.sha 2>/dev/null)" != "$(sha256sum < $SRC)" ]; then
+  mkdir -p "$DIR"; cp "$SRC" "$BIN.new"
+  off=$(grep -boa '__system_property_get' "$BIN.new" | head -1 | cut -d: -f1)
+  [ -n "$off" ] && [ "$(grep -boa '__system_property_get' "$BIN.new" | wc -l)" = 1 ] \
+    || { echo "adb-quest: can't find a single __system_property_get to patch" >&2; exit 1; }
+  printf 'X' | dd of="$BIN.new" bs=1 seek=$((off + 20)) conv=notrunc 2>/dev/null
+  chmod +x "$BIN.new" && mv "$BIN.new" "$BIN" && sha256sum < $SRC > $DIR/src.sha
+  echo "adb-quest: (re)patched from $SRC" >&2
+fi
+exec "$BIN" "$@"

@@ -1,0 +1,36 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Mirror + control any adb device on the X11 desktop with scrcpy.
+# Usage: adb-mirror <ip:port> [window title] [extra scrcpy args]
+# Uses ~/bin/adb-quest on a Quest (Termux's adb patched to work there), else plain adb.
+# Env: MIRROR_SAVE=<file> writes ip:port there once connected.
+set -e
+ADDR="$1"; TITLE="${2:-Mirror}"; shift 2 || shift $#
+[[ "$ADDR" =~ ^[0-9]+(\.[0-9]+){3}:[0-9]+$ ]] || { echo "usage: adb-mirror <ip:port> [title]"; exit 1; }
+
+ADB="$HOME/bin/adb-quest"; [ -x "$ADB" ] || ADB=adb; export ADB
+OUT="$("$ADB" connect "$ADDR" 2>&1)"; echo "$OUT"
+case "$OUT" in *"connected to"*) ;; *) exit 2 ;; esac
+# A rejected key still says "connected" first; make sure it really is online.
+for i in 1 2 3; do
+  ST="$("$ADB" -s "$ADDR" get-state 2>&1)" && break
+  timeout 1 tail -f /dev/null || true
+done
+[ "$ST" = device ] || { echo "device not authorized ($ST) - needs pairing"; "$ADB" disconnect "$ADDR" >/dev/null 2>&1; exit 3; }
+[ -n "$MIRROR_SAVE" ] && { mkdir -p "$(dirname "$MIRROR_SAVE")"; echo "$ADDR" > "$MIRROR_SAVE"; }
+
+export DISPLAY="${DISPLAY:-:0}"
+# The scrcpy window often stays invisible until it's minimized and restored
+# (xfwm on Termux:X11). Do that automatically once the window appears.
+(
+  for i in $(seq 1 40); do
+    W="$(xdotool search --name "^$TITLE\$" 2>/dev/null | head -1)"; [ -n "$W" ] && break
+    timeout 0.5 tail -f /dev/null || true
+  done
+  [ -n "$W" ] || exit 0
+  timeout 0.7 tail -f /dev/null || true
+  xdotool windowminimize "$W"; timeout 0.4 tail -f /dev/null || true
+  xdotool windowactivate "$W" 2>/dev/null || xdotool windowmap "$W"
+) >/dev/null 2>&1 &
+# Software video decode in Termux, so keep the size moderate. Mouse/keyboard control is on by default.
+exec scrcpy -s "$ADDR" --max-size=1600 --max-fps=60 --video-bit-rate=8M \
+  --window-title="$TITLE" --stay-awake "$@"

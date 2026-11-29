@@ -1,0 +1,26 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# x11-kick-window TITLE-REGEX [timeout-seconds]
+#
+# On Termux:X11 + xfwm, new windows (zenity dialogs, scrcpy, ...) sometimes
+# stay invisible until they're minimized and restored. This waits for a window
+# whose title matches TITLE-REGEX, then does exactly that, automatically.
+# Run it in the background right BEFORE starting the window:
+#   x11-kick-window '^Vault' & zenity --password --title="Vault: Password"
+# Every window matching the regex that appears within the timeout is kicked once.
+export DISPLAY="${DISPLAY:-:0}"
+RE="${1:?usage: x11-kick-window TITLE-REGEX [timeout-seconds]}"
+END=$(( $(date +%s) + ${2:-20} ))
+nap() { timeout "$1" tail -f /dev/null || true; }
+done_ids=" "
+while [ "$(date +%s)" -lt "$END" ]; do
+  for W in $(xdotool search --onlyvisible --name "$RE" 2>/dev/null); do
+    case $done_ids in *" $W "*) continue ;; esac
+    done_ids="$done_ids$W "
+    nap 0.5                               # let xfwm finish mapping it first
+    xdotool windowminimize "$W" 2>/dev/null; nap 0.3
+    xdotool windowactivate "$W" 2>/dev/null || xdotool windowmap "$W" 2>/dev/null
+    [ -n "${KICK_ONCE:-}" ] && exit 0
+  done
+  nap 0.2
+done
+exit 0

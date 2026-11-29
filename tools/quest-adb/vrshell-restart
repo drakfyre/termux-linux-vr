@@ -1,0 +1,50 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Restart the Quest home shell (com.oculus.vrshell) over adb.
+# After long uptimes its ShellFrameLoop can get stuck at 100% CPU and home
+# drops to ~26/72 FPS; a force-stop brings it back to 72.
+# Finds the wireless-debugging port via mDNS (~/bin/adb-port), tries each
+# advertised port (one can be stale).
+# Usage: vrshell-restart [port]     (DRY=1: find + connect only, no restart)     Desktop icon: "Restart Quest Home"
+
+say() {  # message to terminal + desktop notification (if X is up)
+  echo "$1"
+  [ -n "$DISPLAY" ] && notify-send -i view-refresh "Restart Quest Home" "$1" 2>/dev/null
+}
+
+PORTS="$1 $(~/bin/adb-port 2>/dev/null | tr '\n' ' ')"
+say "Looking for this Quest's adb port… (trying: $(echo $PORTS))"
+
+# Native Termux adb (~/bin/adb-quest, patched to work on Quest).
+OUT=$(env DRY="$DRY" bash -s -- $PORTS <<'EOF'
+adb() { ~/bin/adb-quest "$@"; }
+dev=""
+for p in "$@"; do
+  d=127.0.0.1:$p
+  adb connect $d >/dev/null 2>&1
+  if [ "$(timeout 5 ~/bin/adb-quest -s $d get-state 2>/dev/null)" = device ]; then dev=$d; break; fi
+  adb disconnect $d >/dev/null 2>&1
+done
+[ -z "$dev" ] && { echo "NOPORT"; exit 1; }
+before=$(adb -s $dev logcat -d | grep 'VrApi   : FPS' | tail -1 | grep -o 'FPS=[0-9]*/[0-9]*')
+[ -n "$DRY" ] && { echo "DRY $dev $before"; exit 0; }
+adb -s $dev shell am force-stop com.oculus.vrshell || { echo "FAILED $dev"; exit 1; }
+sleep 10
+after=$(adb -s $dev logcat -d | grep 'VrApi   : FPS' | tail -1 | grep -o 'FPS=[0-9]*/[0-9]*')
+echo "OK $dev ${before:-FPS=?} ${after:-FPS=?}"
+EOF
+)
+last=$(echo "$OUT" | tail -1)
+case "$last" in
+  OK*)
+    set -- $last
+    say "Quest home restarted via $2. Home was ${3#FPS=} FPS, now ${4#FPS=}."
+    command -v termux-notification >/dev/null && termux-notification --title "Restart Quest Home" --content "Home restarted: ${3#FPS=} → ${4#FPS=} FPS" >/dev/null 2>&1 ;;
+  DRY*)
+    set -- $last; say "Dry run: reached the Quest via $2, home is at ${3#FPS=} FPS (not restarted)." ;;
+  NOPORT)
+    say "Couldn't reach adb. Is Wireless debugging on? Opening the Wireless debugging page so you can check the port; then run: vrshell-restart PORT"
+    ~/bin/wireless-debug-settings >/dev/null 2>&1 ;;
+  *)
+    say "Restart failed: $last" ;;
+esac
+exit 0

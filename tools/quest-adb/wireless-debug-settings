@@ -1,0 +1,8 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# Open Android's own Wireless debugging page directly (Quest, also stock Android).
+# Same intent a long-press on the "Wireless debugging" developer quick-settings tile sends.
+# No adb needed. Then read the IP address & port off that page.
+exec am start -a android.service.quicksettings.action.QS_TILE_PREFERENCES \
+  -n 'com.android.settings/.Settings$DevelopmentSettingsDashboardActivity' \
+  --ecn android.intent.extra.COMPONENT_NAME \
+  'com.android.settings/.development.qstile.DevelopmentTiles$WirelessDebugging' >/dev/null

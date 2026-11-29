@@ -1,0 +1,11 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# claude-done "one-line summary": tell yourself a Claude Code task finished.
+# Sends an Android notification (needs the Termux:API app + `pkg install termux-api`)
+# and a desktop notification when the X11 desktop is up. Ask Claude (in CLAUDE.md) to
+# run it when it finishes a task, so you can wander off while it works.
+msg="${*:?usage: claude-done MESSAGE}"
+command -v termux-notification >/dev/null &&
+  timeout 10 termux-notification --title "Claude" --content "$msg" >/dev/null 2>&1
+[ -e "$PREFIX/tmp/.X11-unix/X0" ] && command -v notify-send >/dev/null &&
+  DISPLAY=${DISPLAY:-:0} timeout 5 notify-send -i dialog-information "Claude" "$msg" >/dev/null 2>&1
+exit 0

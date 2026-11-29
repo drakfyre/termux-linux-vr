@@ -1,0 +1,27 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# apk-install FILE.apk [NAME.apk]
+# Moves an APK into /storage/emulated/0/Download (newest-first there) and opens
+# Android's Files app on the Downloads view so it can be tapped to install.
+# Used as the double-click handler for APKs in Thunar (apk-install.desktop).
+set -u
+DL=/storage/emulated/0/Download
+src=${1:?usage: apk-install FILE.apk [NAME.apk]}
+src=${src#file://}
+name=${2:-$(basename -- "$src")}
+dest="$DL/$name"
+
+notify() { command -v notify-send >/dev/null && notify-send -i package-x-generic "APK install" "$1"; echo "$1"; }
+
+if [ ! -f "$src" ]; then notify "Not found: $src"; exit 1; fi
+
+if [ "$(realpath -- "$src")" != "$(realpath -m -- "$dest")" ]; then
+    mv -f -- "$src" "$dest" || { notify "Couldn't move $name to Download"; exit 1; }
+fi
+touch -- "$dest"   # make it the newest file so it sorts to the top
+
+am start -a android.intent.action.VIEW \
+    -t vnd.android.document/root \
+    -d content://com.android.providers.downloads.documents/root/downloads >/dev/null 2>&1 \
+  || am start -n com.android.documentsui/.LauncherActivity >/dev/null 2>&1
+
+notify "$name is in Download — tap it in Files to install"

@@ -1,0 +1,5 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Toggle Termux:X11's extra-keys button bar live (no restart).
+# ACTION_CUSTOM runs the user action stored in the "<what>Action" pref; swipeDownAction is
+# "toggle additional key bar". (Setting additionalKbdVisible directly is ignored until restart.)
+exec am broadcast -a com.termux.x11.ACTION_CUSTOM -p com.termux.x11 --es what swipeDown >/dev/null 2>&1
