@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.wifiadb" android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="32" />
+    <!-- Not grantable at install: run once over adb:
+         adb shell pm grant com.example.wifiadb android.permission.WRITE_SECURE_SETTINGS -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+    <application android:label="Wireless Debug Toggle" android:icon="@drawable/icon">
+        <!-- Tap in the Quest library: toggles, shows a toast, closes. -->
+        <activity android:name=".ToggleActivity" android:exported="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true" android:noHistory="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- am broadcast -n com.example.wifiadb/.SetReceiver -\-es state on|off|toggle|status -->
+        <receiver android:name=".SetReceiver" android:exported="true" />
+    </application>
+</manifest>

@@ -14,12 +14,14 @@
 #   x11     Desktop helpers: x11-kick-window, x11-toggle-keybar, quest-app-menu
 #   gpu     GPU launchers: godot-gpu (+ EGL fix library), blender-gpu
 #   vault   Encrypted folder in the file manager: vault (needs XFCE/Thunar)
+#   wifiadb Turn Wireless debugging on/off without adb (Quest only): wifi-adb + its
+#           helper app, built on this device and installed over adb
 
 HERE=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
 BIN=$HOME/bin
 LIB=$HOME/.local/lib
 APPS=$HOME/.local/share/applications
-GROUPS_ALL="claude quest x11 gpu vault"
+GROUPS_ALL="claude quest x11 gpu vault wifiadb"
 
 GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
 ok()   { echo -e "  ${GREEN}[+]${NC} $*"; }
@@ -37,6 +39,7 @@ describe() {
         quest)  echo "Quest/adb tools: working adb on Quest, find the wireless-debugging port, restart a sluggish Quest home, APK install from the file manager, mirror other devices (scrcpy)" ;;
         x11)    echo "Desktop helpers: fix invisible new windows, toggle the Termux:X11 key bar, Quest apps in the Applications menu" ;;
         gpu)    echo "GPU launchers: godot-gpu (Godot on the GPU), blender-gpu (Blender 5 on the GPU; needs extra setup, see README)" ;;
+        wifiadb) echo "Wireless debugging switch: wifi-adb on|off|toggle and a Quest app that turns Wireless debugging on/off without adb, so adb-port can switch it on by itself (installs a Java compiler, ~250 MB)" ;;
         vault)  echo "Vault: a password-protected encrypted folder that opens in Thunar (rclone, nothing decrypted on disk)" ;;
     esac
 }
@@ -182,9 +185,44 @@ install_vault() {
     echo -e "  ${CYAN}Run 'vault init' once to set its password. Back up ~/.vault (data AND salt).${NC}"
 }
 
+install_wifiadb() {
+    if ! is_quest; then warn "Skipping the Wireless debugging switch: this isn't a Quest."; return; fi
+    pkgs openjdk-21 d8 aapt apksigner termux-api
+    put wifi-adb/wifi-adb "$BIN/wifi-adb"
+    local keep="$HOME/.local/share/termux-linux-vr/tools/wifi-adb/app" apk="$HOME/.cache/wifi-adb/wifi-adb.apk"
+    if [ "$(cd "$HERE/wifi-adb/app" && pwd -P)" != "$(cd "$keep" 2>/dev/null && pwd -P)" ]; then
+        rm -rf "$keep" && mkdir -p "$(dirname "$keep")" && cp -r "$HERE/wifi-adb/app" "$keep"
+    fi
+    echo -e "  [*] Building the helper app..."
+    if ! bash "$keep/build.sh" "$apk" >/dev/null 2>&1; then
+        warn "Building the helper app failed; try: bash $keep/build.sh"; return
+    fi
+    ok "Built ${apk/#$HOME/~}"
+    desktop_icon toggle-wireless-debugging.desktop "Toggle Wireless Debugging" "env WIFI_ADB_NOTIFY=1 $BIN/wifi-adb toggle" \
+        preferences-system-network "Turn Android's Wireless debugging on or off"
+    # Installing + granting WRITE_SECURE_SETTINGS needs a working adb connection to this device.
+    local ADB="$HOME/bin/adb-quest"; [ -x "$ADB" ] || ADB=adb
+    local dev port
+    dev=$("$ADB" devices 2>/dev/null | awk '$2=="device" && $1 ~ /^127\.0\.0\.1:/ {print $1; exit}')
+    if [ -z "$dev" ] && [ -x "$BIN/adb-port" ]; then
+        for port in $("$BIN/adb-port" -n 2>/dev/null); do
+            "$ADB" connect "127.0.0.1:$port" >/dev/null 2>&1
+            [ "$("$ADB" -s "127.0.0.1:$port" get-state 2>/dev/null)" = device ] && { dev=127.0.0.1:$port; break; }
+        done
+    fi
+    if [ -n "$dev" ] && "$ADB" -s "$dev" install -r "$apk" >/dev/null 2>&1 \
+        && "$ADB" -s "$dev" shell pm grant com.example.wifiadb android.permission.WRITE_SECURE_SETTINGS >/dev/null 2>&1; then
+        ok "Installed the helper app and gave it permission (wifi-adb status: $("$BIN/wifi-adb" status 2>/dev/null))"
+    else
+        warn "Couldn't reach this device over adb, so the helper app isn't installed yet."
+        echo -e "  ${CYAN}Turn on Wireless debugging, pair once (adb pair 127.0.0.1:<port> <code>), then run:${NC}"
+        echo -e "  ${CYAN}  bash $keep/build.sh $apk install${NC}"
+    fi
+}
+
 install_group() {
     case $1 in
-        claude|quest|x11|gpu|vault) ;;
+        claude|quest|x11|gpu|vault|wifiadb) ;;
         *) warn "Unknown group: $1 (groups: $GROUPS_ALL)"; return 1 ;;
     esac
     echo -e "${CYAN}== $1: $(describe "$1" | cut -d: -f1)${NC}"
@@ -201,7 +239,7 @@ if [ $# -gt 0 ]; then
     chosen=("$@")
 else
     for g in $GROUPS_ALL; do
-        [ "$g" = quest ] && ! is_quest && continue
+        [[ "$g" == quest || "$g" == wifiadb ]] && ! is_quest && continue
         echo -e "${CYAN}$(describe "$g")${NC}"
         read -r -p "Install the $g tools? (y/N): " a
         [[ "$a" =~ ^[Yy] ]] && chosen+=("$g")

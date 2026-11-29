@@ -14,7 +14,8 @@
 #  - Termux:X11 autolaunch
 #  - Quest: optional bigger Termux:X11 window (patched on-device)
 #  - Optional tool groups: Claude Code helpers, Quest/adb tools,
-#    desktop helpers, GPU launchers, encrypted vault (tools/install-extras.sh)
+#    desktop helpers, GPU launchers, encrypted vault, Wireless debugging
+#    switch (tools/install-extras.sh)
 #  - Special edition banners :>
 #######################################################
 
@@ -216,8 +217,8 @@ ask_extras() {
     echo ""
     echo -e "${CYAN}Optional tools (each one is a yes/no; add more later with install-extras):${NC}"
     local g a desc
-    for g in claude quest x11 gpu vault; do
-        [ "$g" == "quest" ] && [ "$GPU_DRIVER" != "virgl" ] && continue   # Quest only
+    for g in claude quest x11 gpu vault wifiadb; do
+        [[ "$g" == "quest" || "$g" == "wifiadb" ]] && [ "$GPU_DRIVER" != "virgl" ] && continue   # Quest only
         [ "$g" == "vault" ] && [ "$DE_CHOICE" != "1" ] && continue        # needs XFCE's Thunar
         case $g in
             claude) desc="Claude Code helpers: c (Claude in tmux), claude-remote (Remote Control in the background), claude-done (finished-task notification)" ;;
@@ -225,6 +226,7 @@ ask_extras() {
             x11)    desc="Desktop helpers: fix windows that open invisible, toggle the Termux:X11 key bar, Quest apps in the Applications menu" ;;
             gpu)    desc="GPU launchers: godot-gpu (Godot on the GPU), blender-gpu (Blender 5; needs extra setup, see the README)" ;;
             vault)  desc="Vault: a password-protected encrypted folder that opens in Thunar" ;;
+            wifiadb) desc="Wireless debugging switch: turn it on/off without adb (wifi-adb + a small helper app built on this headset; installs a Java compiler, ~270 MB)" ;;
         esac
         echo -e "  ${WHITE}${desc}${NC}"
         read -p "  Install? (y/N): " a

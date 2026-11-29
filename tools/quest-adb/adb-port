@@ -3,7 +3,7 @@
 # adbd advertises _adb-tls-connect._tcp over mDNS. Prints the port(s).
 # Usage: adb-port [-a] [-n]   (-a: also show pairing service + instance names, all devices)
 # Drops stale ports (adbd keeps advertising old ones after a toggle: we test-connect to our own).
-# If ~/bin/wifi-adb exists (optional helper, not included yet) and Wireless debugging is off,
+# If ~/bin/wifi-adb exists (install-extras group wifiadb) and Wireless debugging is off,
 # it turns it on first and waits for the port. -n: don't turn it on.
 import socket, struct, sys, time
 def qname(n): return b''.join(bytes([len(p)])+p.encode() for p in n.split('.'))+b'\0'

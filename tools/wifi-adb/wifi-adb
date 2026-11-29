@@ -1,0 +1,19 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# Turn Android "Wireless debugging" on/off without adb.
+#   wifi-adb [on|off|toggle|status]     (default: toggle) -> prints on/off
+# Uses the helper app com.example.wifiadb ("Wireless Debug Toggle", built and installed by
+# install-extras), which holds WRITE_SECURE_SETTINGS (granted once over adb). Termux itself
+# can't: Horizon OS blocks the `settings` command for app uids. /system/bin/am (not Termux's am) waits for the reply.
+state=${1:-toggle}
+out=$(/system/bin/am broadcast --user 0 -n com.example.wifiadb/.SetReceiver --es state "$state" 2>&1)
+data=$(printf '%s\n' "$out" | sed -n 's/.*Broadcast completed: result=[0-9]*, data="\(.*\)"$/\1/p')
+if [ -z "$data" ]; then
+  echo "wifi-adb: no reply from the helper app (is com.example.wifiadb installed?)" >&2
+  printf '%s\n' "$out" | tail -3 >&2; exit 2
+fi
+echo "$data"
+case $data in error*) exit 1 ;; esac
+if [ -n "$WIFI_ADB_NOTIFY" ]; then
+  termux-notification --title "Wireless debugging" --content "$data" >/dev/null 2>&1
+  [ -n "$DISPLAY" ] && notify-send -i preferences-system-network "Wireless debugging" "$data" >/dev/null 2>&1
+fi
