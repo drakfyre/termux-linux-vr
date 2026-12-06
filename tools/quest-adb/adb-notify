@@ -1,0 +1,25 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# adb-notify "message" [title]  -- post a notification on another Android device on your Wi-Fi
+# (e.g. your phone) over wireless adb. Nothing is installed on that device: it uses Android's own
+# `cmd notification post`. Needs: that device's Wireless debugging on, the same Wi-Fi, and this
+# device paired with it once (`adb pair IP:PORT CODE`).
+# Which device: its adb serial (shown in `adb devices -l`, or in the mDNS name `adb-SERIAL-...`)
+# in $ADB_NOTIFY_SERIAL or the first line of ~/.config/adb-notify. Exit 2 = device not found.
+SERIAL=${ADB_NOTIFY_SERIAL:-$(head -n1 "$HOME/.config/adb-notify" 2>/dev/null)}
+ADB=${ADB:-adb}
+command -v adb-quest >/dev/null 2>&1 && ADB=${ADB_OVERRIDE:-adb-quest}
+msg=${1:?usage: adb-notify "message" [title]}
+title=${2:-Notification}
+[ -n "$SERIAL" ] || { echo "adb-notify: set ADB_NOTIFY_SERIAL or put the device's serial in ~/.config/adb-notify" >&2; exit 2; }
+target=""
+for try in 1 2 3; do
+  while read -r port ip inst; do
+    case "$inst" in *"$SERIAL"*_adb-tls-connect*) target="$ip:$port"; break;; esac
+  done < <(adb-port -a 2>/dev/null)
+  [ -n "$target" ] && break
+done
+[ -n "$target" ] || { echo "adb-notify: $SERIAL not found (Wireless debugging off, or not on this Wi-Fi?)" >&2; exit 2; }
+"$ADB" connect "$target" >/dev/null 2>&1
+q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+timeout 20 "$ADB" -s "$target" shell "cmd notification post -S bigtext -t $(q "$title") notify-$(date +%s) $(q "$msg")" >/dev/null 2>&1 \
+  && echo "sent to $target" || { echo "adb-notify: post failed on $target" >&2; exit 1; }

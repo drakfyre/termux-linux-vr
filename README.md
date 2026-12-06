@@ -54,6 +54,7 @@ Setup asks about each of these groups (yes/no). To add one later, run `install-e
   * `vrshell-restart` (desktop icon "Restart Quest Home"): after a long uptime the Quest home can get stuck at a low frame rate. This force-stops it over adb, and it comes right back. Your Termux windows survive.
   * `apk-install`: double-clicking an APK in the file manager moves it to Download and opens Android's Files app there; tap it to install.
   * `adb-mirror-gui` (desktop icon "Mirror Device") lists devices with Wireless debugging on your Wi-Fi and mirrors/controls one with scrcpy (it offers pairing if needed). Name devices in `~/.config/adb-names` (`SERIAL Name` per line). `adb-mirror IP:PORT` is the command-line version.
+  * `adb-notify "message" [title]` posts a notification on another Android device on your Wi-Fi (say, your phone) over wireless adb, with nothing installed on it. Put its adb serial in `~/.config/adb-notify`; it needs that device's Wireless debugging on and a one-time `adb pair`.
   * `quest-push HOST:PORT FOLDER [DEST]` copies a big folder to another Quest over wireless adb, with retries and a progress file.
 * **x11**: desktop helpers.
   * `x11-kick-window 'title regex'`: on Termux:X11 + xfwm, new windows sometimes stay invisible until minimized and restored. This does that automatically (run it in the background just before opening the window).

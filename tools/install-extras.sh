@@ -103,7 +103,7 @@ install_quest() {
     if ! is_quest; then warn "Skipping the Quest/adb tools: this isn't a Quest."; return; fi
     pkgs android-tools python scrcpy zenity
     local f
-    for f in adb-quest adb-port adb-mirror adb-mirror-gui apk-install quest-push vrshell-restart wireless-debug-settings; do
+    for f in adb-quest adb-port adb-notify adb-mirror adb-mirror-gui apk-install quest-push vrshell-restart wireless-debug-settings; do
         put "quest-adb/$f" "$BIN/$f"
     done
     # Plain `adb` = the Quest-patched one (Termux's own adb crashes on Quest before it starts).

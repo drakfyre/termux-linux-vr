@@ -41,7 +41,9 @@ def query(tries=3):
                         found[(n,a[0])]=port
                     o+=ln
             except Exception: pass
-        if found: break
+        # -a wants every device: our own replies arrive at once, so don't stop on them
+        # (a phone in power save can miss the first query and was never asked again)
+        if found and '-a' not in sys.argv: break
     return found
 def myip():
     try:
@@ -56,7 +58,7 @@ me=myip()
 def mine(found):
     # this device's live connect ports (stale advertisements refuse connections)
     return {k:v for k,v in found.items() if k[1]==me and '_adb-tls-connect' in k[0] and alive(v)}
-found=query()
+found=query(4 if '-a' in sys.argv else 3)
 WIFI_ADB=os.path.expanduser('~/bin/wifi-adb')
 if '-a' not in sys.argv and '-n' not in sys.argv and not mine(found) and os.access(WIFI_ADB,os.X_OK):
     st=subprocess.run([WIFI_ADB,'status'],capture_output=True,text=True).stdout.strip()
