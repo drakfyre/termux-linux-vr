@@ -7,13 +7,14 @@
 NAMES="$HOME/.config/adb-names"; LOG="$HOME/.cache/adb-mirror.log"; mkdir -p "$HOME/.cache"
 ADB="$HOME/bin/adb-quest"; [ -x "$ADB" ] || ADB=adb
 T="Mirror"
+STALE="$HOME/.cache/adb-mirror.stale"   # adb-port lists dead (refused) ports here
 
 name_of() { awk -v s="$1" '$1==s {$1=""; sub(/^ /,""); print; exit}' "$NAMES" 2>/dev/null; }
 serial_of() { awk -v n="$1" '{s=$1; $1=""; sub(/^ /,""); if (tolower($0)==tolower(n)) {print s; exit}}' "$NAMES" 2>/dev/null; }
 myip() { python3 -c 'import socket;u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);u.connect(("224.0.0.251",5353));print(u.getsockname()[0])' 2>/dev/null; }
 # lines: port ip serial kind   (kind = connect|pairing)
 scan() {
-  "$HOME/bin/adb-port" -a 2>/dev/null | while read -r port ip inst; do
+  "$HOME/bin/adb-port" -a 2>"$STALE" | while read -r port ip inst; do
     s="${inst#adb-}"; kind=connect; [[ "$inst" == *_adb-tls-pairing* ]] && kind=pairing
     s="${s%%._adb-tls-*}"; [[ "$s" == *-??????* ]] && s="${s%-*}"
     echo "$port $ip $s $kind"
@@ -45,6 +46,12 @@ launch() { # ip:port name  [tries pairing once on rejection]
     kill -0 "$pid" 2>/dev/null && continue
     wait "$pid"; rc=$?
     [ "$rc" = 0 ] && return 0
+    # Network trouble is not a pairing problem. (An unpaired device says just "failed to
+    # connect to IP:port"; these add a reason.)
+    if grep -qiE "refused|timed out|no route|unreachable" "$LOG"; then
+      err "Couldn't reach $name at $addr. This isn't a pairing problem.\n\nIs Wireless debugging on, and is $name awake and on this Wi-Fi?\n\n$(tail -2 "$LOG" | sed 's/[<>&]/ /g')"
+      return 1
+    fi
     if [ "$rc" = 3 ] || grep -q "failed to connect" "$LOG"; then
       if [ -z "$PAIRED_ONCE" ]; then
         PAIRED_ONCE=1; pair "${addr%:*}" "$name" || return 1
@@ -68,6 +75,11 @@ if [ -n "$1" ]; then                       # direct mode, e.g. "Phone"
   NAME="$1"; S="$(serial_of "$NAME")"; T="$NAME mirror"
   A="$(scan | awk -v s="$S" '$3==s && $4=="connect" {print $2":"$1; exit}')"
   if [ -z "$A" ]; then
+    if [ -n "$S" ] && grep -q "^stale: .* adb-$S-" "$STALE"; then
+      zenity --question --title="$T" --width=420 --ok-label="Try again" --cancel-label="Close" \
+        --text="$NAME is on the Wi-Fi, but it's only announcing an old, dead port.\n\nWireless debugging is probably off. Turn it on in $NAME's Developer options (if it's already on, switch it off and on), then try again." || exit 0
+      exec "$0" "$NAME"
+    fi
     PRE=""; [ -s "$HOME/.config/adb-mirror/$NAME.last" ] && PRE="$(cat "$HOME/.config/adb-mirror/$NAME.last")"
     A="$(manual "$PRE")"
   fi

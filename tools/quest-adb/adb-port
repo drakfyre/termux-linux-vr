@@ -38,7 +38,7 @@ def query(tries=3):
                     n,o=rname(b,o); ty,_,_,ln=struct.unpack('>HHIH',b[o:o+10]); o+=10
                     if ty==33:
                         port=struct.unpack('>H',b[o+4:o+6])[0]
-                        found[(n,a[0])]=port
+                        found[(n,a[0],port)]=port   # port in the key: one name can come with two ports
                     o+=ln
             except Exception: pass
         # -a wants every device: our own replies arrive at once, so don't stop on them
@@ -49,6 +49,14 @@ def myip():
     try:
         u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); u.connect(('224.0.0.251',5353)); return u.getsockname()[0]
     except OSError: return None
+def refused(ip,port):
+    # True only if the device actively refuses the port (= stale advertisement).
+    # A timeout is kept: the device may just be asleep.
+    c=socket.socket(); c.settimeout(2)
+    try: c.connect((ip,port)); return False
+    except ConnectionRefusedError: return True
+    except OSError: return False
+    finally: c.close()
 def alive(port):
     c=socket.socket(); c.settimeout(0.5)
     try: c.connect(('127.0.0.1',port)); return True
@@ -74,8 +82,13 @@ if '-a' not in sys.argv and '-n' not in sys.argv and not mine(found) and os.acce
             else: print('no live port 20 s after turning it on (Wi-Fi connected? network allowed?)',file=sys.stderr)
 if not found: print('no adb mDNS reply (is Wireless debugging on?)',file=sys.stderr); sys.exit(1)
 if '-a' in sys.argv:
-    for (n,ip),p in found.items(): print(p,ip,n)
-    sys.exit(0)
-live=mine(found) if me and any(ip==me for (_,ip) in found) else {k:v for k,v in found.items() if '_adb-tls-connect' in k[0]}
+    # Drop stale connect ports of every device (Android keeps advertising the old one after a
+    # toggle or reconnect); they go to stderr. Pairing ports are never poked.
+    shown=0
+    for (n,ip,p) in found:
+        if '_adb-tls-connect' in n and refused(ip,p): print('stale:',p,ip,n,file=sys.stderr)
+        else: print(p,ip,n); shown+=1
+    sys.exit(0 if shown else 1)
+live=mine(found) if me and any(k[1]==me for k in found) else {k:v for k,v in found.items() if '_adb-tls-connect' in k[0]}
 if not live: print('only stale ports advertised (Wireless debugging just toggled, or off?)',file=sys.stderr); sys.exit(1)
 for p in sorted(set(live.values())): print(p)
